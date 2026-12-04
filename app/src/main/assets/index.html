@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Shared screen</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eceef2;
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #screen { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
+    image-rendering: auto; user-select: none; -webkit-user-drag: none; }
+  #stage.fill #screen { width: 100%; height: 100%; }
+  #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 8px; align-items: center;
+    padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+    background: linear-gradient(#000c, #0000); transition: opacity .3s; z-index: 2; }
+  #bar.hidden { opacity: 0; pointer-events: none; }
+  #state { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #888; flex: none; }
+  .dot.live { background: #3dd68c; box-shadow: 0 0 8px #3dd68c; }
+  .dot.warn { background: #f5b942; }
+  button { font: inherit; color: #fff; background: #ffffff22; border: 1px solid #ffffff33; border-radius: 999px;
+    padding: 7px 14px; cursor: pointer; flex: none; }
+  button:hover { background: #ffffff33; }
+  button.on { background: #2f6fed; border-color: #2f6fed; }
+  #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 3; padding: 24px; }
+  #overlay[hidden] { display: none; }
+  .card { background: #1a1d23; border-radius: 16px; padding: 24px; width: 100%; max-width: 360px; text-align: center; box-shadow: 0 10px 40px #0008; }
+  .card h1 { font-size: 20px; margin: 0 0 6px; }
+  .card p { color: #9aa1ad; margin: 0 0 16px; }
+  .card input { width: 100%; font-size: 24px; text-align: center; letter-spacing: 6px; padding: 10px; border-radius: 10px;
+    border: 1px solid #ffffff33; background: #000; color: #fff; margin-bottom: 12px; }
+  .card button { width: 100%; padding: 12px; background: #2f6fed; border: none; font-weight: 600; }
+  .err { color: #ff6b6b !important; min-height: 1.4em; margin: 8px 0 0 !important; }
+  .spinner { width: 34px; height: 34px; border: 3px solid #ffffff33; border-top-color: #fff; border-radius: 50%;
+    animation: spin 1s linear infinite; margin: 0 auto 14px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="stage"><img id="screen" alt=""></div>
+
+<div id="bar">
+  <div id="state"><span id="dot" class="dot"></span><span id="stateText">Connecting…</span></div>
+  <button id="audioBtn" hidden>🔈 Sound</button>
+  <button id="fitBtn" title="Fit or fill the window">Fill</button>
+  <button id="fsBtn" title="Full screen">⛶ Full screen</button>
+</div>
+
+<div id="overlay">
+  <div class="card" id="waitCard">
+    <div class="spinner"></div>
+    <h1 id="waitTitle">Connecting…</h1>
+    <p id="waitText">Looking for the shared screen.</p>
+  </div>
+  <form class="card" id="pinCard" hidden>
+    <h1>Enter PIN</h1>
+    <p>Ask the person sharing their screen for the PIN.</p>
+    <input id="pinInput" type="password" inputmode="numeric" autocomplete="off" maxlength="8" required>
+    <button type="submit">Watch</button>
+    <p class="err" id="pinErr"></p>
+  </form>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var img = $("screen"), stage = $("stage"), bar = $("bar"), dot = $("dot"), stateText = $("stateText");
+  var overlay = $("overlay"), waitCard = $("waitCard"), pinCard = $("pinCard");
+  var audioBtn = $("audioBtn"), fitBtn = $("fitBtn"), fsBtn = $("fsBtn");
+
+  var pin = "";
+  try { pin = localStorage.getItem("ssl_pin") || ""; } catch (e) {}
+  var online = false, videoOn = false, audioWanted = false, audioAvailable = false;
+  var lastFrameAt = 0;
+
+  function q() { return "pin=" + encodeURIComponent(pin) + "&t=" + Date.now(); }
+
+  function setState(kind, text) {
+    dot.className = "dot" + (kind ? " " + kind : "");
+    stateText.textContent = text;
+  }
+
+  function showWait(title, text) {
+    overlay.hidden = false; pinCard.hidden = true; waitCard.hidden = false;
+    $("waitTitle").textContent = title; $("waitText").textContent = text;
+  }
+
+  function showPin(error) {
+    overlay.hidden = false; waitCard.hidden = true; pinCard.hidden = false;
+    $("pinErr").textContent = error || "";
+    setTimeout(function () { $("pinInput").focus(); }, 50);
+  }
+
+  function hideOverlay() { overlay.hidden = true; }
+
+  function fetchInfo() {
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 4000);
+    return fetch("/info?" + q(), { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) { clearTimeout(timer); if (!r.ok) throw new Error("bad"); return r.json(); })
+      .catch(function (e) { clearTimeout(timer); throw e; });
+  }
+
+  function startVideo() {
+    videoOn = true;
+    img.src = "/stream?" + q();
+  }
+
+  function stopVideo() {
+    videoOn = false;
+    img.removeAttribute("src");
+  }
+
+  img.addEventListener("load", function () {
+    lastFrameAt = Date.now();
+    if (online) hideOverlay();
+  });
+  img.addEventListener("error", function () {
+    if (videoOn) { videoOn = false; setTimeout(tick, 1000); }
+  });
+
+  function describe(info) {
+    var v = info.viewers === 1 ? "1 viewer" : info.viewers + " viewers";
+    return (info.paused ? "Paused" : "Live") + " · " + info.device + " · " + v;
+  }
+
+  // Checks the phone every 3 seconds and (re)connects when needed.
+  var ticking = false;
+  function tick() {
+    if (ticking) return;
+    ticking = true;
+    fetchInfo().then(function (info) {
+      ticking = false;
+      if (info.pinRequired && !info.pinOk) {
+        online = false; stopVideo();
+        setState("warn", "PIN needed");
+        if (pinCard.hidden) showPin(pin ? "Wrong PIN, try again." : "");
+        return;
+      }
+      if (!info.running) {
+        online = false; stopVideo();
+        setState("warn", "Not sharing right now");
+        showWait("Waiting for the phone", "Sharing is stopped. This page reconnects by itself.");
+        return;
+      }
+      var wasOnline = online;
+      online = true;
+      setState(info.paused ? "warn" : "live", describe(info));
+      if (!videoOn || !wasOnline) {
+        showWait("Connecting…", "Starting the picture.");
+        startVideo();
+      } else if (lastFrameAt) {
+        hideOverlay();
+      }
+      audioAvailable = !!info.audio;
+      audioBtn.hidden = !audioAvailable;
+      if (audioWanted && audioAvailable && !audioRunning) startAudio();
+    }).catch(function () {
+      ticking = false;
+      if (online) { online = false; stopVideo(); }
+      setState("warn", "Can't reach the phone");
+      showWait("Can't reach the phone", "Make sure you're on the same Wi-Fi or hotspot. Retrying…");
+    });
+  }
+
+  pinCard.addEventListener("submit", function (e) {
+    e.preventDefault();
+    pin = $("pinInput").value.trim();
+    try { localStorage.setItem("ssl_pin", pin); } catch (err) {}
+    $("pinErr").textContent = "";
+    showWait("Checking PIN…", "");
+    tick();
+  });
+
+  // ---------------------------------------------------------------- sound
+  var actx = null, audioRunning = false, audioCtrl = null, nextTime = 0;
+
+  function setAudioButton() {
+    audioBtn.textContent = audioWanted ? "🔊 Sound on" : "🔈 Sound";
+    audioBtn.className = audioWanted ? "on" : "";
+  }
+
+  function startAudio() {
+    if (audioRunning || !window.fetch || !window.ReadableStream) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!actx) actx = new AC();
+    if (actx.resume) actx.resume();
+    audioRunning = true;
+    audioCtrl = window.AbortController ? new AbortController() : null;
+    nextTime = 0;
+    fetch("/audio?" + q(), { cache: "no-store", signal: audioCtrl ? audioCtrl.signal : undefined }).then(function (r) {
+      if (!r.ok || !r.body) throw new Error("no audio");
+      var rate = parseInt(r.headers.get("X-Sample-Rate"), 10) || 48000;
+      var ch = parseInt(r.headers.get("X-Channels"), 10) || 2;
+      var frameBytes = 2 * ch;
+      var reader = r.body.getReader();
+      var left = new Uint8Array(0);
+      function pump() {
+        return reader.read().then(function (res) {
+          if (res.done) throw new Error("ended");
+          var chunk = res.value;
+          var buf;
+          if (left.length) { buf = new Uint8Array(left.length + chunk.length); buf.set(left); buf.set(chunk, left.length); }
+          else buf = chunk;
+          var usable = buf.length - (buf.length % frameBytes);
+          left = buf.slice(usable);
+          if (usable > 0 && audioWanted) play(buf, usable, rate, ch, frameBytes);
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () {}).then(function () {
+      audioRunning = false;
+    });
+  }
+
+  function play(buf, usable, rate, ch, frameBytes) {
+    var frames = usable / frameBytes;
+    var dv = new DataView(buf.buffer, buf.byteOffset, usable);
+    var ab = actx.createBuffer(ch, frames, rate);
+    for (var c = 0; c < ch; c++) {
+      var out = ab.getChannelData(c);
+      for (var i = 0; i < frames; i++) out[i] = dv.getInt16((i * ch + c) * 2, true) / 32768;
+    }
+    var now = actx.currentTime;
+    if (nextTime < now + 0.02) nextTime = now + 0.1;      // ran dry: small safety buffer
+    if (nextTime > now + 0.6) return;                      // too far behind: drop to stay in sync
+    var src = actx.createBufferSource();
+    src.buffer = ab;
+    src.connect(actx.destination);
+    src.start(nextTime);
+    nextTime += ab.duration;
+  }
+
+  function stopAudio() {
+    if (audioCtrl) { try { audioCtrl.abort(); } catch (e) {} }
+    audioCtrl = null;
+    audioRunning = false;
+  }
+
+  audioBtn.addEventListener("click", function () {
+    audioWanted = !audioWanted;
+    setAudioButton();
+    if (audioWanted) startAudio(); else stopAudio();
+  });
+
+  // ---------------------------------------------------------------- view controls
+  fitBtn.addEventListener("click", function () {
+    var fill = stage.classList.toggle("fill");
+    fitBtn.textContent = fill ? "Fit" : "Fill";
+  });
+
+  var root = document.documentElement;
+  var canFs = !!(root.requestFullscreen || root.webkitRequestFullscreen);
+  if (!canFs) fsBtn.hidden = true;
+  fsBtn.addEventListener("click", function () {
+    var inFs = document.fullscreenElement || document.webkitFullscreenElement;
+    if (inFs) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
+  });
+  stage.addEventListener("dblclick", function () { if (canFs) fsBtn.click(); });
+
+  // Hide the top bar after a few seconds without interaction.
+  var hideTimer = null;
+  function poke() {
+    bar.classList.remove("hidden");
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () { if (online) bar.classList.add("hidden"); }, 3500);
+  }
+  ["mousemove", "touchstart", "click", "keydown"].forEach(function (ev) {
+    document.addEventListener(ev, poke, { passive: true });
+  });
+
+  // Coming back to the tab: open a fresh stream so the picture is current.
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { stopVideo(); tick(); }
+  });
+
+  setAudioButton();
+  poke();
+  showWait("Connecting…", "Looking for the shared screen.");
+  tick();
+  setInterval(tick, 3000);
+})();
+</script>
+</body>
+</html>

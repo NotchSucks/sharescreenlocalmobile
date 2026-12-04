@@ -1,0 +1,306 @@
+package com.sharescreen.local
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.WindowInsets
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.Spinner
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+
+class MainActivity : Activity() {
+
+    private companion object {
+        const val REQ_CAPTURE = 1
+        const val REQ_PERMS = 2
+
+        val RESOLUTIONS = listOf(100 to "Full (sharpest, more data)", 75 to "High", 60 to "Medium (recommended)", 45 to "Low", 33 to "Very low (slow Wi-Fi)")
+        val QUALITIES = listOf(90 to "Best", 80 to "High", 70 to "Normal (recommended)", 55 to "Low", 40 to "Lowest")
+        val FPS = listOf(30 to "30 fps (smooth)", 20 to "20 fps (recommended)", 15 to "15 fps", 10 to "10 fps (saves battery)", 5 to "5 fps (slides, documents)")
+    }
+
+    private lateinit var prefs: Prefs
+    private lateinit var status: TextView
+    private lateinit var statusDetail: TextView
+    private lateinit var startStop: Button
+    private lateinit var pause: Button
+    private lateinit var addresses: TextView
+    private lateinit var qr: ImageView
+    private lateinit var resolution: Spinner
+    private lateinit var quality: Spinner
+    private lateinit var fps: Spinner
+    private lateinit var pin: EditText
+    private lateinit var port: EditText
+    private lateinit var audio: Switch
+    private lateinit var settingsLocked: TextView
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastQrUrl: String? = null
+    private var shownError: String? = null
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        prefs = Prefs(this)
+
+        status = findViewById(R.id.status)
+        statusDetail = findViewById(R.id.statusDetail)
+        startStop = findViewById(R.id.startStop)
+        pause = findViewById(R.id.pause)
+        addresses = findViewById(R.id.addresses)
+        qr = findViewById(R.id.qr)
+        resolution = findViewById(R.id.resolution)
+        quality = findViewById(R.id.quality)
+        fps = findViewById(R.id.fps)
+        pin = findViewById(R.id.pin)
+        port = findViewById(R.id.port)
+        audio = findViewById(R.id.audio)
+        settingsLocked = findViewById(R.id.settingsLocked)
+
+        applyInsets()
+
+        setupSpinner(resolution, RESOLUTIONS, prefs.scalePercent) { prefs.scalePercent = it }
+        setupSpinner(quality, QUALITIES, prefs.jpegQuality) { prefs.jpegQuality = it }
+        setupSpinner(fps, FPS, prefs.maxFps) { prefs.maxFps = it }
+        pin.setText(prefs.pin)
+        port.setText(prefs.port.toString())
+        audio.isChecked = prefs.audio
+        if (Build.VERSION.SDK_INT < 29) {
+            audio.isChecked = false
+            audio.isEnabled = false
+            audio.text = "Share sound (needs Android 10 or newer)"
+        }
+        audio.setOnCheckedChangeListener { _, checked -> prefs.audio = checked }
+
+        startStop.setOnClickListener {
+            if (ShareState.running) {
+                startService(Intent(this, ScreenShareService::class.java).setAction(ScreenShareService.ACTION_STOP))
+            } else {
+                beginSharing()
+            }
+            handler.postDelayed({ refresh() }, 300)
+        }
+        pause.setOnClickListener {
+            val action = if (ShareState.paused) ScreenShareService.ACTION_RESUME else ScreenShareService.ACTION_PAUSE
+            startService(Intent(this, ScreenShareService::class.java).setAction(action))
+            handler.postDelayed({ refresh() }, 200)
+        }
+    }
+
+    private fun applyInsets() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            val root = findViewById<View>(R.id.root)
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+                insets
+            }
+        }
+    }
+
+    private fun setupSpinner(spinner: Spinner, options: List<Pair<Int, String>>, current: Int, onPick: (Int) -> Unit) {
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, options.map { it.second })
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+        val idx = options.indexOfFirst { it.first == current }.let { if (it < 0) options.size / 2 else it }
+        spinner.setSelection(idx)
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                onPick(options[position].first)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(ticker)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(ticker)
+        saveTextSettings()
+    }
+
+    private fun saveTextSettings(): Boolean {
+        val p = port.text.toString().trim().toIntOrNull()
+        if (p == null || p < 1024 || p > 65535) {
+            port.error = "Use a number from 1024 to 65535"
+            return false
+        }
+        prefs.port = p
+        val pinText = pin.text.toString().trim()
+        if (pinText.isNotEmpty() && pinText.length < 4) {
+            pin.error = "Use at least 4 digits, or leave empty"
+            return false
+        }
+        prefs.pin = pinText
+        return true
+    }
+
+    // ---------------------------------------------------------------- start flow
+
+    private fun beginSharing() {
+        if (!saveTextSettings()) return
+        ShareState.lastError = null
+        shownError = null
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) needed += Manifest.permission.POST_NOTIFICATIONS
+        if (prefs.audio && Build.VERSION.SDK_INT >= 29 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) needed += Manifest.permission.RECORD_AUDIO
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), REQ_PERMS)
+        } else {
+            askForCapture()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_PERMS) return
+        val audioIdx = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+        if (audioIdx >= 0 && grantResults.getOrNull(audioIdx) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Sound won't be shared (microphone permission is needed to capture app sound).", Toast.LENGTH_LONG).show()
+        }
+        // Sharing works without these permissions, so continue either way.
+        askForCapture()
+    }
+
+    private fun askForCapture() {
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Screen capture is not available on this device.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_CAPTURE) return
+        if (resultCode != RESULT_OK || data == null) {
+            Toast.makeText(this, "Sharing cancelled.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(this, ScreenShareService::class.java)
+            .setAction(ScreenShareService.ACTION_START)
+            .putExtra(ScreenShareService.EXTRA_RESULT_CODE, resultCode)
+            .putExtra(ScreenShareService.EXTRA_RESULT_DATA, data)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not start sharing: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+        handler.postDelayed({ refresh() }, 500)
+    }
+
+    // ---------------------------------------------------------------- UI refresh
+
+    private fun refresh() {
+        val running = ShareState.running
+        val paused = ShareState.paused
+        val viewers = ShareState.viewers.get()
+        val portNum = if (running) ShareState.port else (port.text.toString().toIntOrNull() ?: prefs.port)
+
+        if (running) {
+            status.text = if (paused) "Paused" else "Sharing"
+            status.setTextColor(if (paused) getColor(R.color.muted) else getColor(R.color.live))
+            val v = when (viewers) { 0 -> "No one is watching yet"; 1 -> "1 viewer watching"; else -> "$viewers viewers watching" }
+            statusDetail.text = if (ShareState.audioActive) "$v · sound on" else v
+            startStop.text = "Stop sharing"
+            startStop.setBackgroundResource(R.drawable.btn_danger)
+            pause.visibility = View.VISIBLE
+            pause.text = if (paused) "Resume" else "Pause (hide screen)"
+        } else {
+            status.text = "Not sharing"
+            status.setTextColor(getColor(R.color.text))
+            statusDetail.text = "Tap Start sharing to begin."
+            startStop.text = "Start sharing"
+            startStop.setBackgroundResource(R.drawable.btn_primary)
+            pause.visibility = View.GONE
+        }
+
+        val err = ShareState.lastError
+        if (err != null) {
+            statusDetail.text = err
+            if (err != shownError) {
+                shownError = err
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            }
+        }
+
+        val enabled = !running
+        for (v in listOf(resolution, quality, fps, pin, port)) v.isEnabled = enabled
+        audio.isEnabled = enabled && Build.VERSION.SDK_INT >= 29
+        settingsLocked.visibility = if (running) View.VISIBLE else View.GONE
+
+        val addrs = NetUtil.localAddresses()
+        if (addrs.isEmpty()) {
+            addresses.text = "Not connected.\nJoin a Wi-Fi network or turn on Hotspot."
+            addresses.setTextColor(getColor(R.color.danger))
+            setQr(null)
+        } else {
+            addresses.setTextColor(getColor(R.color.accent))
+            addresses.text = addrs.joinToString("\n") { "${it.label}:\nhttp://${it.ip}:$portNum" }
+            setQr("http://${addrs.first().ip}:$portNum")
+        }
+    }
+
+    private fun setQr(url: String?) {
+        if (url == lastQrUrl) return
+        lastQrUrl = url
+        if (url == null) {
+            qr.setImageDrawable(null)
+            qr.visibility = View.GONE
+            return
+        }
+        try {
+            val size = 512
+            val matrix = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, size, size, mapOf(EncodeHintType.MARGIN to 1))
+            val pixels = IntArray(size * size)
+            for (y in 0 until size) for (x in 0 until size) {
+                pixels[y * size + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+            }
+            val bmp = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+            qr.setImageBitmap(bmp)
+            qr.visibility = View.VISIBLE
+        } catch (_: Exception) {
+            qr.visibility = View.GONE
+        }
+    }
+}

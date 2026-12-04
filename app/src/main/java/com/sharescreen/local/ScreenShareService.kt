@@ -1,0 +1,583 @@
+package com.sharescreen.local
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.Display
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Foreground service that captures the screen with MediaProjection, encodes frames
+ * as JPEG and serves them (plus optional audio) over the local network.
+ */
+class ScreenShareService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.sharescreen.local.START"
+        const val ACTION_STOP = "com.sharescreen.local.STOP"
+        const val ACTION_PAUSE = "com.sharescreen.local.PAUSE"
+        const val ACTION_RESUME = "com.sharescreen.local.RESUME"
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_RESULT_DATA = "resultData"
+
+        private const val CHANNEL_ID = "sharing"
+        private const val NOTIFICATION_ID = 1
+        private const val SAMPLE_RATE = 48000
+        private const val CHANNELS = 2
+    }
+
+    private lateinit var prefs: Prefs
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    private var encoderThread: Thread? = null
+    private var audioThread: Thread? = null
+    private var server: HttpServer? = null
+    private var frameHub: FrameHub? = null
+    private var audioHub: AudioHub? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    // Capture size (already scaled) and the full-resolution size it was derived from.
+    private var capW = 0
+    private var capH = 0
+    private var dpi = 160
+
+    // Latest captured picture, shared between the capture and encoder threads.
+    private val bitmapLock = Object()
+    private var latestBitmap: Bitmap? = null
+    private var tightBuffer: ByteBuffer? = null
+    @Volatile private var dirty = false
+    @Volatile private var stopping = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = Prefs(this)
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> handleStart(intent)
+            ACTION_STOP -> stopSharing()
+            ACTION_PAUSE -> setPaused(true)
+            ACTION_RESUME -> setPaused(false)
+            else -> if (!ShareState.running) stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun handleStart(intent: Intent) {
+        if (ShareState.running) return
+        stopping = false
+        ShareState.lastError = null
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+        }
+        val wantAudio = prefs.audio && Build.VERSION.SDK_INT >= 29 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        // Android 14+: the foreground service must be running before getMediaProjection().
+        try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= 29) {
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (wantAudio) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(NOTIFICATION_ID, notification, type)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            fail("Could not start sharing: ${e.message}")
+            return
+        }
+
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            fail("Screen capture permission was not granted.")
+            return
+        }
+
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val mp = try {
+            mpm.getMediaProjection(resultCode, data)
+        } catch (e: Exception) {
+            null
+        }
+        if (mp == null) {
+            fail("Could not start screen capture. Please try again.")
+            return
+        }
+        projection = mp
+
+        val frames = FrameHub().also { frameHub = it }
+        val audio = if (wantAudio) AudioHub().also { audioHub = it } else null
+        ShareState.port = prefs.port
+        ShareState.paused = false
+        ShareState.viewers.set(0)
+
+        // Web server first, so a busy port is reported before we start capturing.
+        val html = try {
+            assets.open("index.html").use { it.readBytes() }
+        } catch (e: Exception) {
+            "<h1>Viewer page missing</h1>".toByteArray()
+        }
+        val srv = HttpServer(prefs.port, prefs.pin, html, frames, audio, SAMPLE_RATE, CHANNELS)
+        try {
+            srv.start()
+        } catch (e: Exception) {
+            mp.stop()
+            projection = null
+            fail("Port ${prefs.port} is busy. Pick another port in Settings.")
+            return
+        }
+        server = srv
+        ShareState.running = true
+
+        acquireWifiLock()
+
+        val ct = HandlerThread("capture").also { it.start() }
+        captureThread = ct
+        val handler = Handler(ct.looper)
+        captureHandler = handler
+
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                mainHandler.post { stopSharing() }
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                // Android 14+: called at start and whenever the captured area changes size
+                // (rotation, or the shared app's window changes when sharing one app).
+                handler.post { resizeCapture(width, height) }
+            }
+        }, handler)
+
+        val (fullW, fullH) = realDisplaySize()
+        handler.post { startCapture(fullW, fullH) }
+        startEncoder()
+        if (audio != null) startAudio(mp, audio)
+        updateNotification()
+    }
+
+    // ---------------------------------------------------------------- capture
+
+    private fun realDisplaySize(): Pair<Int, Int> {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display.getRealMetrics(metrics)
+        dpi = metrics.densityDpi
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    private fun scaled(fullW: Int, fullH: Int): Pair<Int, Int> {
+        val scale = prefs.scalePercent.coerceIn(20, 100) / 100f
+        var w = (fullW * scale).toInt()
+        var h = (fullH * scale).toInt()
+        // Keep the larger side reasonable to protect slow phones and networks.
+        val maxSide = 1920
+        if (maxOf(w, h) > maxSide) {
+            val f = maxSide.toFloat() / maxOf(w, h)
+            w = (w * f).toInt(); h = (h * f).toInt()
+        }
+        w = maxOf(2, w and 1.inv())
+        h = maxOf(2, h and 1.inv())
+        return w to h
+    }
+
+    /** Runs on the capture thread. */
+    private fun startCapture(fullW: Int, fullH: Int) {
+        val mp = projection ?: return
+        val (w, h) = scaled(fullW, fullH)
+        capW = w; capH = h
+        val reader = newReader(w, h)
+        imageReader = reader
+        virtualDisplay = try {
+            mp.createVirtualDisplay(
+                "ShareScreenLocal", w, h, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface, null, captureHandler
+            )
+        } catch (e: Exception) {
+            mainHandler.post { fail("Screen capture failed: ${e.message}") }
+            null
+        }
+    }
+
+    /** Runs on the capture thread. */
+    private fun resizeCapture(fullW: Int, fullH: Int) {
+        val vd = virtualDisplay ?: return
+        if (fullW <= 0 || fullH <= 0) return
+        val (w, h) = scaled(fullW, fullH)
+        if (w == capW && h == capH) return
+        capW = w; capH = h
+        val old = imageReader
+        val reader = newReader(w, h)
+        imageReader = reader
+        try {
+            vd.resize(w, h, dpi)
+            vd.surface = reader.surface
+        } catch (_: Exception) {
+        }
+        try { old?.setOnImageAvailableListener(null, null); old?.close() } catch (_: Exception) {}
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Before Android 14 we follow screen rotation ourselves.
+        if (Build.VERSION.SDK_INT < 34 && ShareState.running) {
+            val (w, h) = realDisplaySize()
+            captureHandler?.post { resizeCapture(w, h) }
+        }
+    }
+
+    @SuppressLint("WrongConstant")
+    private fun newReader(w: Int, h: Int): ImageReader {
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        reader.setOnImageAvailableListener({ r -> onImage(r) }, captureHandler)
+        return reader
+    }
+
+    /** Copies the newest image into [latestBitmap]; the encoder thread does the rest. */
+    private fun onImage(reader: ImageReader) {
+        val image = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: return
+        try {
+            if (ShareState.paused || stopping) return
+            val w = image.width
+            val h = image.height
+            val plane = image.planes[0]
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val src = plane.buffer
+            synchronized(bitmapLock) {
+                var bmp = latestBitmap
+                if (bmp == null || bmp.width != w || bmp.height != h) {
+                    bmp?.recycle()
+                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    latestBitmap = bmp
+                }
+                val tightRow = w * 4
+                if (pixelStride == 4 && rowStride == tightRow) {
+                    src.rewind()
+                    bmp!!.copyPixelsFromBuffer(src)
+                } else {
+                    var tight = tightBuffer
+                    if (tight == null || tight.capacity() != tightRow * h) {
+                        tight = ByteBuffer.allocateDirect(tightRow * h).order(ByteOrder.nativeOrder())
+                        tightBuffer = tight
+                    }
+                    tight!!.clear()
+                    if (pixelStride == 4) {
+                        for (row in 0 until h) {
+                            src.limit(row * rowStride + tightRow)
+                            src.position(row * rowStride)
+                            tight.put(src)
+                        }
+                        src.clear()
+                    } else {
+                        for (row in 0 until h) for (col in 0 until w) {
+                            val base = row * rowStride + col * pixelStride
+                            tight.put(src.get(base)); tight.put(src.get(base + 1))
+                            tight.put(src.get(base + 2)); tight.put(src.get(base + 3))
+                        }
+                    }
+                    tight.flip()
+                    bmp!!.copyPixelsFromBuffer(tight)
+                }
+                dirty = true
+                bitmapLock.notifyAll()
+            }
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun startEncoder() {
+        val t = Thread({
+            val out = ByteArrayOutputStream(256 * 1024)
+            while (!stopping) {
+                val started = SystemClock.elapsedRealtime()
+                var jpeg: ByteArray? = null
+                synchronized(bitmapLock) {
+                    while (!dirty && !stopping) {
+                        try { bitmapLock.wait(1000) } catch (_: InterruptedException) { return@Thread }
+                    }
+                    if (stopping) return@Thread
+                    val bmp = latestBitmap
+                    dirty = false
+                    if (bmp != null && !ShareState.paused) {
+                        out.reset()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, prefs.jpegQuality.coerceIn(20, 95), out)
+                        jpeg = out.toByteArray()
+                    }
+                }
+                jpeg?.let { frameHub?.publish(it) }
+                // Respect the frame-rate limit. Changes that arrive meanwhile set `dirty`
+                // and are picked up on the next loop, so the last frame is never lost.
+                val minInterval = 1000L / prefs.maxFps.coerceIn(1, 60)
+                val spent = SystemClock.elapsedRealtime() - started
+                if (spent < minInterval) {
+                    try { Thread.sleep(minInterval - spent) } catch (_: InterruptedException) { return@Thread }
+                }
+            }
+        }, "jpeg-encoder")
+        t.priority = Thread.NORM_PRIORITY + 1
+        encoderThread = t
+        t.start()
+    }
+
+    private fun pausedFrame(): ByteArray {
+        val w = if (capW > 0) capW else 720
+        val h = if (capH > 0) capH else 1280
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawColor(Color.rgb(16, 18, 22))
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = minOf(w, h) / 12f
+        }
+        c.drawText("Sharing paused", w / 2f, h / 2f, p)
+        p.textSize = minOf(w, h) / 22f
+        p.color = Color.rgb(160, 166, 176)
+        c.drawText("The picture will come back soon", w / 2f, h / 2f + p.textSize * 2f, p)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun setPaused(paused: Boolean) {
+        if (!ShareState.running) return
+        ShareState.paused = paused
+        if (paused) {
+            val frame = pausedFrame()
+            frameHub?.publish(frame)
+            // A frame that was being encoded when we paused could slip out after this
+            // one, so send the paused picture once more shortly after.
+            mainHandler.postDelayed({ if (ShareState.running && ShareState.paused) frameHub?.publish(frame) }, 400)
+        } else {
+            // Re-send the current screen right away.
+            synchronized(bitmapLock) { dirty = latestBitmap != null; bitmapLock.notifyAll() }
+        }
+        updateNotification()
+    }
+
+    // ---------------------------------------------------------------- audio
+
+    @SuppressLint("MissingPermission")
+    private fun startAudio(mp: MediaProjection, hub: AudioHub) {
+        if (Build.VERSION.SDK_INT < 29) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        val record = try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(mp)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+            AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minBuf * 2, SAMPLE_RATE * CHANNELS * 2 / 5))
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+        } catch (e: Exception) {
+            ShareState.lastError = "Sound could not be shared on this phone."
+            return
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            ShareState.lastError = "Sound could not be shared on this phone."
+            return
+        }
+        val t = Thread({
+            try {
+                record.startRecording()
+                ShareState.audioActive = true
+                val chunk = ByteArray(SAMPLE_RATE / 50 * CHANNELS * 2) // 20 ms
+                while (!stopping) {
+                    val n = record.read(chunk, 0, chunk.size)
+                    if (n < 0) break
+                    if (n > 0 && !ShareState.paused) hub.publish(chunk.copyOf(n))
+                }
+            } catch (_: Exception) {
+            } finally {
+                ShareState.audioActive = false
+                try { record.stop() } catch (_: Exception) {}
+                record.release()
+            }
+        }, "audio-capture")
+        t.priority = Thread.MAX_PRIORITY
+        audioThread = t
+        t.start()
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    private fun acquireWifiLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "ShareScreenLocal").also {
+                it.setReferenceCounted(false)
+                it.acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun fail(message: String) {
+        ShareState.lastError = message
+        stopSharing()
+    }
+
+    private fun stopSharing() {
+        stopping = true
+        ShareState.running = false
+        ShareState.paused = false
+        ShareState.audioActive = false
+        synchronized(bitmapLock) { bitmapLock.notifyAll() }
+        server?.stop(); server = null
+        frameHub?.close(); frameHub = null
+        audioHub?.close(); audioHub = null
+        encoderThread?.interrupt(); encoderThread = null
+        audioThread = null // exits on its own once `stopping` is set
+        val handler = captureHandler
+        val vd = virtualDisplay
+        val reader = imageReader
+        virtualDisplay = null; imageReader = null
+        val mp = projection
+        projection = null
+        if (handler != null) {
+            handler.post {
+                try { vd?.release() } catch (_: Exception) {}
+                try { reader?.setOnImageAvailableListener(null, null); reader?.close() } catch (_: Exception) {}
+                synchronized(bitmapLock) { latestBitmap?.recycle(); latestBitmap = null }
+                captureThread?.quitSafely()
+            }
+        } else {
+            try { vd?.release() } catch (_: Exception) {}
+        }
+        try { mp?.stop() } catch (_: Exception) {}
+        try { wifiLock?.release() } catch (_: Exception) {}
+        wifiLock = null
+        ShareState.viewers.set(0)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (ShareState.running) stopSharing()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- notification
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(CHANNEL_ID, "Screen sharing", NotificationManager.IMPORTANCE_LOW)
+            ch.description = "Shown while your screen is being shared"
+            ch.setShowBadge(false)
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun servicePending(action: String, code: Int): PendingIntent =
+        PendingIntent.getService(
+            this, code, Intent(this, ScreenShareService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun buildNotification(): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val addr = NetUtil.localAddresses().firstOrNull()
+        val url = if (addr != null) "http://${addr.ip}:${prefs.port}" else "Connect to Wi-Fi or turn on hotspot"
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL_ID)
+        else @Suppress("DEPRECATION") Notification.Builder(this)
+        val paused = ShareState.paused
+        builder.setSmallIcon(R.drawable.ic_stat_share)
+            .setContentTitle(if (paused) "Screen sharing paused" else "Sharing your screen")
+            .setContentText(url)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+        @Suppress("DEPRECATION")
+        builder.addAction(
+            Notification.Action.Builder(
+                null,
+                if (paused) "Resume" else "Pause",
+                servicePending(if (paused) ACTION_RESUME else ACTION_PAUSE, 1)
+            ).build()
+        )
+        @Suppress("DEPRECATION")
+        builder.addAction(Notification.Action.Builder(null, "Stop", servicePending(ACTION_STOP, 2)).build())
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
+    }
+
+    private fun updateNotification() {
+        if (!ShareState.running) return
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+        }
+    }
+}
