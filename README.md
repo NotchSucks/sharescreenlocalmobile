@@ -26,8 +26,9 @@ Open it on the phone, then allow "Install unknown apps" for your browser or file
 - **Pause** hides your screen without disconnecting viewers (also from the notification).
 - Optional **sound** sharing (Android 10+; only from apps that allow capture, e.g. most games and video players
   but not some protected apps). Viewers tap "Sound" to hear it.
-- Frame rates from 5 up to **60, 90 and 120 fps**. Several encoder threads work in parallel at high
-  frame rates; the app and the viewer page show the real fps being sent. 60+ fps needs a fast phone,
+- **Hardware H.264 video** (default): smooth 60 fps with little data and battery use.
+  "Compatible (JPEG)" mode is still there for very old browsers.
+- Frame rates from 5 up to **60, 90 and 120 fps**; the app and the viewer page show the real fps being sent. 60+ fps needs a fast phone,
   good Wi-Fi and Medium/Low resolution, and viewers only see as many fps as their screen refreshes
   (most screens are 60 Hz; 120 needs a 120 Hz viewer screen).
 - Resolution and quality settings for slow networks or to save battery.
@@ -54,6 +55,12 @@ base64 -w0 release.jks   # paste the output into KEYSTORE_BASE64
 ```
 
 ## How it works
-MediaProjection captures the screen into an ImageReader; frames are JPEG-encoded at the chosen
-frame rate and served by a small built-in HTTP server as an MJPEG stream (`/stream`). Sound uses
+**Fast mode (default):** MediaProjection draws the screen straight into the phone's hardware H.264
+encoder (no CPU copies). Each encoded frame is wrapped as a fragmented-MP4 fragment and streamed
+from `/video`; the viewer page plays it with Media Source Extensions (ManagedMediaSource on
+iPhone/iPad), so the viewer also decodes in hardware. The player stays at the live edge (about
+50 ms of buffer) and new viewers start from a key frame on request.
+
+**Compatible mode:** frames are JPEG-encoded by parallel worker threads and served as MJPEG
+(`/stream`), for very old browsers. Sound uses
 AudioPlaybackCapture and is streamed as raw PCM (`/audio`), played in the page with the Web Audio API.

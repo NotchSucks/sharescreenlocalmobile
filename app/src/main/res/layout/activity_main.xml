@@ -246,6 +246,15 @@
 
             <TextView
                 style="@style/SettingLabel"
+                android:text="Video engine" />
+
+            <Spinner
+                android:id="@+id/engine"
+                android:layout_width="match_parent"
+                android:layout_height="48dp" />
+
+            <TextView
+                style="@style/SettingLabel"
                 android:text="Resolution" />
 
             <Spinner

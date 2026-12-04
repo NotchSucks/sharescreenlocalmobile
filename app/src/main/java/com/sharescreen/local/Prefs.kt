@@ -7,7 +7,7 @@ class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     var scalePercent: Int
-        get() = sp.getInt("scale", 60)
+        get() = sp.getInt("scale", 75)
         set(v) = sp.edit().putInt("scale", v).apply()
 
     var jpegQuality: Int
@@ -15,7 +15,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putInt("quality", v).apply()
 
     var maxFps: Int
-        get() = sp.getInt("fps", 20)
+        get() = sp.getInt("fps", 60)
         set(v) = sp.edit().putInt("fps", v).apply()
 
     var pin: String
@@ -25,6 +25,11 @@ class Prefs(context: Context) {
     var port: Int
         get() = sp.getInt("port", 8080)
         set(v) = sp.edit().putInt("port", v).apply()
+
+    /** "h264" = hardware video (fast), "jpeg" = compatible mode for old browsers. */
+    var engine: String
+        get() = sp.getString("engine", "h264") ?: "h264"
+        set(v) = sp.edit().putString("engine", v).apply()
 
     var audio: Boolean
         get() = sp.getBoolean("audio", false)

@@ -11,9 +11,11 @@
   html, body { margin: 0; height: 100%; background: #000; color: #eceef2;
     font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
   #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  #screen { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
+  #screen, #vid { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
     image-rendering: auto; user-select: none; -webkit-user-drag: none; }
-  #stage.fill #screen { width: 100%; height: 100%; }
+  #stage.fill #screen, #stage.fill #vid { width: 100%; height: 100%; }
+  #vid { background: #000; }
+  [hidden] { display: none !important; }
   #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 8px; align-items: center;
     padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
     background: linear-gradient(#000c, #0000); transition: opacity .3s; z-index: 2; }
@@ -41,7 +43,7 @@
 </style>
 </head>
 <body>
-<div id="stage"><img id="screen" alt=""></div>
+<div id="stage"><img id="screen" alt="" hidden><video id="vid" muted playsinline autoplay disableremoteplayback hidden></video></div>
 
 <div id="bar">
   <div id="state"><span id="dot" class="dot"></span><span id="stateText">Connecting…</span></div>
@@ -69,7 +71,7 @@
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
-  var img = $("screen"), stage = $("stage"), bar = $("bar"), dot = $("dot"), stateText = $("stateText");
+  var img = $("screen"), vid = $("vid"), stage = $("stage"), bar = $("bar"), dot = $("dot"), stateText = $("stateText");
   var overlay = $("overlay"), waitCard = $("waitCard"), pinCard = $("pinCard");
   var audioBtn = $("audioBtn"), fitBtn = $("fitBtn"), fsBtn = $("fsBtn");
 
@@ -106,23 +108,125 @@
       .catch(function (e) { clearTimeout(timer); throw e; });
   }
 
-  function startVideo() {
+  // ---------------------------------------------------------------- video
+  // "h264": hardware-encoded video in fragmented MP4, played via Media Source Extensions
+  //         (ManagedMediaSource on iPhone/iPad). Low CPU, low data, high fps.
+  // "jpeg": compatible mode, a stream of JPEG pictures in an <img>.
+  var MSClass = window.ManagedMediaSource || window.MediaSource;
+  var h264 = null, lastTrim = 0;
+
+  function canH264() {
+    try {
+      return !!(MSClass && window.fetch && window.ReadableStream && window.AbortController &&
+        MSClass.isTypeSupported('video/mp4; codecs="avc1.42C01F"'));
+    } catch (e) { return false; }
+  }
+
+  function startVideo(mode) {
     videoOn = true;
-    img.src = "/stream?" + q();
+    lastFrameAt = 0;
+    if (mode === "h264") {
+      if (!canH264()) {
+        videoOn = false;
+        showWait("This browser can't play fast video",
+          "On the sharing phone open Settings → Video engine and choose Compatible (JPEG), or use an up-to-date Chrome, Safari or Firefox.");
+        return;
+      }
+      img.hidden = true; vid.hidden = false;
+      startH264();
+    } else {
+      vid.hidden = true; img.hidden = false;
+      img.src = "/stream?" + q();
+    }
   }
 
   function stopVideo() {
     videoOn = false;
     img.removeAttribute("src");
+    if (h264) {
+      h264.dead = true;
+      try { h264.ctrl.abort(); } catch (e) {}
+      try { URL.revokeObjectURL(h264.url); } catch (e) {}
+      h264 = null;
+      vid.removeAttribute("src");
+      try { vid.load(); } catch (e) {}
+    }
   }
 
-  img.addEventListener("load", function () {
+  function startH264() {
+    var session = { dead: false, ctrl: new AbortController(), ms: new MSClass(), url: "" };
+    h264 = session;
+    vid.disableRemotePlayback = true;
+    vid.muted = true;
+    vid.playsInline = true;
+    session.url = URL.createObjectURL(session.ms);
+    vid.src = session.url;
+    session.ms.addEventListener("sourceopen", function () {
+      fetch("/video?" + q(), { cache: "no-store", signal: session.ctrl.signal }).then(function (r) {
+        if (!r.ok || !r.body) throw new Error("video " + r.status);
+        var codecs = r.headers.get("X-Codecs") || "avc1.42C01F";
+        var sb = session.ms.addSourceBuffer('video/mp4; codecs="' + codecs + '"');
+        var queue = [], queued = 0;
+        function feed() {
+          if (session.dead || sb.updating || !queue.length) return;
+          var buf = new Uint8Array(queued), o = 0;
+          for (var i = 0; i < queue.length; i++) { buf.set(queue[i], o); o += queue[i].length; }
+          queue = []; queued = 0;
+          try { sb.appendBuffer(buf); } catch (e) { restartVideo(); }
+        }
+        sb.addEventListener("updateend", function () {
+          if (session.dead) return;
+          chase();
+          trim(sb);
+          feed();
+        });
+        var reader = r.body.getReader();
+        function pump() {
+          return reader.read().then(function (res) {
+            if (res.done || session.dead) throw new Error("ended");
+            queue.push(res.value); queued += res.value.length;
+            feed();
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function () {
+        // Stream ended (phone rotated, stopped, or network hiccup): reconnect.
+        if (!session.dead) restartVideo();
+      });
+    }, { once: true });
+  }
+
+  function restartVideo() {
+    stopVideo();
+    setTimeout(tick, 300);
+  }
+
+  // Keep playback at the live edge: speed up a little when slightly behind,
+  // jump when clearly behind. This is what keeps the delay low.
+  function chase() {
+    var b = vid.buffered;
+    if (!b.length) return;
+    var start = b.start(b.length - 1), end = b.end(b.length - 1);
+    if (vid.currentTime < start) vid.currentTime = start;
+    var lag = end - vid.currentTime;
+    if (lag > 0.3) { vid.currentTime = Math.max(start, end - 0.03); vid.playbackRate = 1; }
+    else vid.playbackRate = lag > 0.08 ? 1.2 : 1;
+    if (vid.paused) { var p = vid.play(); if (p && p.catch) p.catch(function () {}); }
     lastFrameAt = Date.now();
     if (online) hideOverlay();
-  });
-  img.addEventListener("error", function () {
-    if (videoOn) { videoOn = false; setTimeout(tick, 1000); }
-  });
+  }
+
+  // Drop old video from memory every few seconds.
+  function trim(sb) {
+    var now = Date.now();
+    if (now - lastTrim < 3000 || sb.updating) return;
+    lastTrim = now;
+    var b = vid.buffered;
+    if (b.length && vid.currentTime - b.start(0) > 8) {
+      try { sb.remove(b.start(0), vid.currentTime - 4); } catch (e) {}
+    }
+  }
 
   function describe(info) {
     var v = info.viewers === 1 ? "1 viewer" : info.viewers + " viewers";
@@ -155,7 +259,7 @@
       setState(info.paused ? "warn" : "live", describe(info));
       if (!videoOn || !wasOnline) {
         showWait("Connecting…", "Starting the picture.");
-        startVideo();
+        startVideo(info.mode);
       } else if (lastFrameAt) {
         hideOverlay();
       }

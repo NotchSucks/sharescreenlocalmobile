@@ -11,8 +11,6 @@ class FrameHub {
     private var closed = false
 
     private var lastSourceSeq = 0L
-    private var countWindowStart = System.nanoTime()
-    private var countInWindow = 0
 
     fun publish(jpeg: ByteArray) = synchronized(lock) {
         frame = jpeg
@@ -31,18 +29,7 @@ class FrameHub {
         lock.notifyAll()
     }
 
-    /** Measures the real number of frames sent per second, shown in the app and viewer. */
-    private fun countFrame() {
-        countInWindow++
-        ShareState.lastFrameAtMs = android.os.SystemClock.elapsedRealtime()
-        val now = System.nanoTime()
-        val elapsed = now - countWindowStart
-        if (elapsed >= 1_000_000_000L) {
-            ShareState.fps = (countInWindow * 1_000_000_000L / elapsed).toInt()
-            countInWindow = 0
-            countWindowStart = now
-        }
-    }
+    private fun countFrame() = ShareState.onFrameSent()
 
     fun latest(): ByteArray? = synchronized(lock) { frame }
 

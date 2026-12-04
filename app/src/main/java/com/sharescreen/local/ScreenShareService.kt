@@ -73,6 +73,8 @@ class ScreenShareService : Service() {
     private var server: HttpServer? = null
     private var frameHub: FrameHub? = null
     private var audioHub: AudioHub? = null
+    private var videoHub: VideoHub? = null
+    @Volatile private var h264: H264Encoder? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     // Capture size (already scaled) and the full-resolution size it was derived from.
@@ -166,7 +168,23 @@ class ScreenShareService : Service() {
         } catch (e: Exception) {
             "<h1>Viewer page missing</h1>".toByteArray()
         }
-        val srv = HttpServer(prefs.port, prefs.pin, html, frames, audio, SAMPLE_RATE, CHANNELS)
+        // Prefer the hardware H.264 encoder; fall back to JPEG if this phone can't do it.
+        val fps = prefs.maxFps.coerceIn(1, 120)
+        val (fullW0, fullH0) = realDisplaySize()
+        if (prefs.engine == "h264") {
+            val hub = VideoHub { h264?.requestKeyFrame() }
+            val (ew, eh) = encoderSize(fullW0, fullH0)
+            val enc = H264Encoder.create(ew, eh, fps, H264Encoder.bitrateFor(ew, eh, fps, prefs.jpegQuality), hub)
+            if (enc != null) {
+                h264 = enc
+                videoHub = hub
+                capW = ew; capH = eh
+            } else {
+                ShareState.lastError = "Fast video isn't available on this phone, so compatible (JPEG) mode is used."
+            }
+        }
+        ShareState.mode = if (h264 != null) "h264" else "jpeg"
+        val srv = HttpServer(prefs.port, prefs.pin, html, frames, audio, SAMPLE_RATE, CHANNELS, videoHub, fps)
         try {
             srv.start()
         } catch (e: Exception) {
@@ -198,9 +216,8 @@ class ScreenShareService : Service() {
             }
         }, handler)
 
-        val (fullW, fullH) = realDisplaySize()
-        handler.post { startCapture(fullW, fullH) }
-        startEncoder()
+        handler.post { startCapture(fullW0, fullH0) }
+        if (h264 == null) startEncoder()
         if (audio != null) startAudio(mp, audio)
         updateNotification()
     }
@@ -235,6 +252,20 @@ class ScreenShareService : Service() {
     /** Runs on the capture thread. */
     private fun startCapture(fullW: Int, fullH: Int) {
         val mp = projection ?: return
+        val enc = h264
+        if (enc != null) {
+            virtualDisplay = try {
+                mp.createVirtualDisplay(
+                    "ShareScreenLocal", enc.width, enc.height, dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    enc.surface, null, captureHandler
+                )
+            } catch (e: Exception) {
+                mainHandler.post { fail("Screen capture failed: ${e.message}") }
+                null
+            }
+            return
+        }
         val (w, h) = scaled(fullW, fullH)
         capW = w; capH = h
         val reader = newReader(w, h)
@@ -251,10 +282,41 @@ class ScreenShareService : Service() {
         }
     }
 
+    private fun encoderSize(fullW: Int, fullH: Int): Pair<Int, Int> {
+        val (w, h) = scaled(fullW, fullH)
+        return H264Encoder.fitSize(w, h)
+    }
+
+    /**
+     * Runs on the capture thread. Replaces the H.264 encoder (new size, or after a pause).
+     * Viewers' streams end and their pages reconnect automatically within a moment.
+     */
+    private fun restartH264(w: Int, h: Int) {
+        val vd = virtualDisplay ?: return
+        val hub = videoHub ?: return
+        val old = h264 ?: return
+        val fps = prefs.maxFps.coerceIn(1, 120)
+        hub.reset()
+        val enc = H264Encoder.create(w, h, fps, H264Encoder.bitrateFor(w, h, fps, prefs.jpegQuality), hub) ?: return
+        try {
+            vd.resize(w, h, dpi)
+            vd.surface = enc.surface
+        } catch (_: Exception) {
+        }
+        h264 = enc
+        capW = w; capH = h
+        old.release()
+    }
+
     /** Runs on the capture thread. */
     private fun resizeCapture(fullW: Int, fullH: Int) {
         val vd = virtualDisplay ?: return
         if (fullW <= 0 || fullH <= 0) return
+        if (h264 != null) {
+            val (ew, eh) = encoderSize(fullW, fullH)
+            if (ew != capW || eh != capH) restartH264(ew, eh)
+            return
+        }
         val (w, h) = scaled(fullW, fullH)
         if (w == capW && h == capH) return
         capW = w; capH = h
@@ -442,6 +504,11 @@ class ScreenShareService : Service() {
     private fun setPaused(paused: Boolean) {
         if (!ShareState.running) return
         ShareState.paused = paused
+        if (h264 != null) {
+            captureHandler?.post { setPausedH264(paused) }
+            updateNotification()
+            return
+        }
         if (paused) {
             val frame = pausedFrame()
             frameHub?.publishIfNewer(synchronized(bitmapLock) { ++captureSeq }, frame)
@@ -455,6 +522,41 @@ class ScreenShareService : Service() {
             synchronized(bitmapLock) { dirty = latestBitmap != null; bitmapLock.notifyAll() }
         }
         updateNotification()
+    }
+
+    /**
+     * H.264 pause: disconnect the screen from the encoder and draw a "paused" picture
+     * into it instead. Resume starts a fresh encoder connected to the screen again.
+     */
+    private fun setPausedH264(paused: Boolean) {
+        val vd = virtualDisplay ?: return
+        val enc = h264 ?: return
+        if (paused) {
+            try { vd.surface = null } catch (_: Exception) {}
+            drawPausedH264(enc)
+        } else {
+            restartH264(enc.width, enc.height)
+        }
+    }
+
+    private fun drawPausedH264(enc: H264Encoder) {
+        if (!ShareState.running || !ShareState.paused || h264 !== enc) return
+        try {
+            val c = if (Build.VERSION.SDK_INT >= 23) enc.surface.lockHardwareCanvas() else enc.surface.lockCanvas(null)
+            val w = enc.width.toFloat(); val h = enc.height.toFloat()
+            c.drawColor(Color.rgb(16, 18, 22))
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = minOf(w, h) / 12f
+            }
+            c.drawText("Sharing paused", w / 2f, h / 2f, p)
+            p.textSize = minOf(w, h) / 22f
+            p.color = Color.rgb(160, 166, 176)
+            c.drawText("The picture will come back soon", w / 2f, h / 2f + p.textSize * 2f, p)
+            enc.surface.unlockCanvasAndPost(c)
+        } catch (_: Exception) {
+        }
+        // Redraw now and then so viewers who join during the pause get a picture too.
+        captureHandler?.postDelayed({ drawPausedH264(enc) }, 1000)
     }
 
     // ---------------------------------------------------------------- audio
@@ -594,6 +696,9 @@ class ScreenShareService : Service() {
         audioHub?.close(); audioHub = null
         encoderThreads.forEach { it.interrupt() }; encoderThreads = emptyList()
         audioThread = null // exits on its own once `stopping` is set
+        videoHub?.close(); videoHub = null
+        val enc = h264
+        h264 = null
         val handler = captureHandler
         val vd = virtualDisplay
         val reader = imageReader
@@ -603,12 +708,14 @@ class ScreenShareService : Service() {
         if (handler != null) {
             handler.post {
                 try { vd?.release() } catch (_: Exception) {}
+                enc?.release()
                 try { reader?.setOnImageAvailableListener(null, null); reader?.close() } catch (_: Exception) {}
                 synchronized(bitmapLock) { latestBitmap?.recycle(); latestBitmap = null }
                 captureThread?.quitSafely()
             }
         } else {
             try { vd?.release() } catch (_: Exception) {}
+            enc?.release()
         }
         try { mp?.stop() } catch (_: Exception) {}
         try { wifiLock?.release() } catch (_: Exception) {}

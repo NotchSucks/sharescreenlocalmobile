@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  *  /          viewer web page
  *  /info      JSON status (also used to check the PIN)
+ *  /video     live H.264 in fragmented MP4 (hardware encoded; played with MediaSource)
  *  /stream    MJPEG video (multipart/x-mixed-replace), works in any browser <img>
  *  /audio     raw 16-bit little-endian PCM, read by the page with fetch()
  *  /snapshot.jpg  latest frame
@@ -31,6 +32,8 @@ class HttpServer(
     private val audio: AudioHub?,
     private val audioSampleRate: Int,
     private val audioChannels: Int,
+    private val video: VideoHub? = null,
+    private val maxFps: Int = 60,
 ) {
     private var serverSocket: ServerSocket? = null
     private val pool: ExecutorService = Executors.newCachedThreadPool()
@@ -158,6 +161,7 @@ class HttpServer(
                     append("\"audio\":").append(ok && audio != null && ShareState.audioActive).append(',')
                     append("\"viewers\":").append(ShareState.viewers.get()).append(',')
                     append("\"fps\":").append(ShareState.currentFps()).append(',')
+                    append("\"mode\":\"").append(if (video != null) "h264" else "jpeg").append("\",")
                     append("\"device\":\"").append(jsonEscape(Build.MODEL ?: "Android")).append("\"")
                     append("}")
                 }
@@ -167,6 +171,13 @@ class HttpServer(
                 if (!pinOk(req)) { Thread.sleep(400); sendSimple(out, 403, "Forbidden", "text/plain", "Wrong PIN".toByteArray()); return }
                 socket.soTimeout = 0
                 streamMjpeg(out)
+            }
+            "/video" -> {
+                if (!pinOk(req)) { Thread.sleep(400); sendSimple(out, 403, "Forbidden", "text/plain", "Wrong PIN".toByteArray()); return }
+                val hub = video
+                if (hub == null) { sendSimple(out, 404, "Not Found", "text/plain", "Video mode is JPEG".toByteArray()); return }
+                socket.soTimeout = 0
+                streamVideo(out, hub)
             }
             "/audio" -> {
                 if (!pinOk(req)) { Thread.sleep(400); sendSimple(out, 403, "Forbidden", "text/plain", "Wrong PIN".toByteArray()); return }
@@ -227,6 +238,54 @@ class HttpServer(
                 out.flush()
             }
         } finally {
+            ShareState.viewers.decrementAndGet()
+        }
+    }
+
+    private fun streamVideo(out: OutputStream, hub: VideoHub) {
+        val cfg = hub.awaitConfig(5000)
+        if (cfg == null) {
+            sendSimple(out, 503, "Service Unavailable", "text/plain", "Video is starting".toByteArray())
+            return
+        }
+        val generation = hub.generation
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: video/mp4\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "X-Codecs: ${cfg.codecString}\r\n" +
+            "X-Width: ${cfg.width}\r\n" +
+            "X-Height: ${cfg.height}\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.ISO_8859_1))
+        out.write(Mp4.initSegment(cfg))
+        out.flush()
+        val viewer = hub.register()
+        ShareState.viewers.incrementAndGet()
+        // Frames are laid end to end on the timeline. Each lasts as long as the gap to the
+        // previous frame, but never longer than one frame at the max fps: when the screen
+        // is idle the player just waits for the next frame, so delay never builds up.
+        val maxDur = Mp4.TIMESCALE / maxFps.coerceIn(1, 240)
+        val minDur = Mp4.TIMESCALE / 480
+        var seq = 1
+        var base = 0L
+        var lastPts = -1L
+        try {
+            while (running && !hub.closed && hub.generation == generation) {
+                val f = viewer.poll(500) ?: continue
+                if (viewer.needKeyFrame) {
+                    if (!f.keyFrame) continue
+                    viewer.needKeyFrame = false
+                }
+                val dur = if (lastPts < 0) maxDur
+                else ((f.ptsUs - lastPts) * Mp4.TIMESCALE / 1_000_000L).toInt().coerceIn(minDur, maxDur)
+                lastPts = f.ptsUs
+                out.write(Mp4.fragment(seq++, base, dur, f.keyFrame, f.sample))
+                out.flush()
+                base += dur
+            }
+        } finally {
+            hub.unregister(viewer)
             ShareState.viewers.decrementAndGet()
         }
     }

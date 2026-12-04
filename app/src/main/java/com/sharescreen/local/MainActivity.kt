@@ -33,16 +33,20 @@ class MainActivity : Activity() {
         const val REQ_CAPTURE = 1
         const val REQ_PERMS = 2
 
-        val RESOLUTIONS = listOf(100 to "Full (sharpest, more data)", 75 to "High", 60 to "Medium (recommended)", 45 to "Low", 33 to "Very low (slow Wi-Fi)")
+        val ENGINES = listOf(
+            1 to "Fast: hardware video (recommended)",
+            0 to "Compatible: JPEG (very old browsers)",
+        )
+        val RESOLUTIONS = listOf(100 to "Full (sharpest)", 75 to "High (recommended)", 60 to "Medium", 45 to "Low", 33 to "Very low (slow Wi-Fi)")
         val QUALITIES = listOf(90 to "Best", 80 to "High", 70 to "Normal (recommended)", 55 to "Low", 40 to "Lowest")
         val FPS = listOf(
-            120 to "120 fps (experimental: fastest phones, Low resolution)",
-            90 to "90 fps (fast phones, Low resolution)",
-            60 to "60 fps (very smooth, Medium or Low resolution)",
-            30 to "30 fps (smooth)",
-            20 to "20 fps (recommended)",
+            120 to "120 fps (120 Hz phones, recent models)",
+            90 to "90 fps",
+            60 to "60 fps (smooth, recommended)",
+            30 to "30 fps (saves battery)",
+            20 to "20 fps",
             15 to "15 fps",
-            10 to "10 fps (saves battery)",
+            10 to "10 fps",
             5 to "5 fps (slides, documents)",
         )
     }
@@ -57,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var resolution: Spinner
     private lateinit var quality: Spinner
     private lateinit var fps: Spinner
+    private lateinit var engine: Spinner
     private lateinit var pin: EditText
     private lateinit var port: EditText
     private lateinit var audio: Switch
@@ -88,6 +93,7 @@ class MainActivity : Activity() {
         resolution = findViewById(R.id.resolution)
         quality = findViewById(R.id.quality)
         fps = findViewById(R.id.fps)
+        engine = findViewById(R.id.engine)
         pin = findViewById(R.id.pin)
         port = findViewById(R.id.port)
         audio = findViewById(R.id.audio)
@@ -97,13 +103,14 @@ class MainActivity : Activity() {
 
         applyInsets()
 
+        setupSpinner(engine, ENGINES, if (prefs.engine == "h264") 1 else 0) { prefs.engine = if (it == 1) "h264" else "jpeg" }
         setupSpinner(resolution, RESOLUTIONS, prefs.scalePercent) { prefs.scalePercent = it }
         setupSpinner(quality, QUALITIES, prefs.jpegQuality) { prefs.jpegQuality = it }
         setupSpinner(fps, FPS, prefs.maxFps) { picked ->
-            if (picked >= 60 && picked != prefs.maxFps) {
+            if (picked >= 90 && picked != prefs.maxFps) {
                 Toast.makeText(
                     this,
-                    "High frame rates need a fast phone and good Wi-Fi. Use Medium or Low resolution. " +
+                    "90-120 fps needs a recent phone and good Wi-Fi; lower the resolution if it can't keep up. " +
                         "The app shows the real fps while sharing.",
                     Toast.LENGTH_LONG
                 ).show()
@@ -309,7 +316,7 @@ class MainActivity : Activity() {
         }
 
         val enabled = !running
-        for (v in listOf(resolution, quality, fps, pin, port)) v.isEnabled = enabled
+        for (v in listOf(engine, resolution, quality, fps, pin, port)) v.isEnabled = enabled
         audio.isEnabled = enabled && Build.VERSION.SDK_INT >= 29
         settingsLocked.visibility = if (running) View.VISIBLE else View.GONE
 
