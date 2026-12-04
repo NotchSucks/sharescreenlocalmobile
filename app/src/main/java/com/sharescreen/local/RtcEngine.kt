@@ -99,12 +99,16 @@ class RtcEngine(
                 PeerConnectionFactory.Options.ADAPTER_TYPE_VPN or
                 PeerConnectionFactory.Options.ADAPTER_TYPE_LOOPBACK
         }
+        Diag.step("rtc: factory")
         factory = PeerConnectionFactory.builder()
             .setOptions(options)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
             .createPeerConnectionFactory()
+        Diag.step("rtc: texture helper")
         textureHelper = SurfaceTextureHelper.create("screen-capture", eglBase.eglBaseContext)
+            ?: throw IllegalStateException("SurfaceTextureHelper unavailable")
+        Diag.step("rtc: video source")
         // isScreencast = false: keep the frame rate up (lower resolution first if needed).
         source = factory.createVideoSource(false)
         track = factory.createVideoTrack("screen", source)
@@ -127,14 +131,17 @@ class RtcEngine(
                 textureHelper.setTextureSize(width, height)
                 val s = Surface(textureHelper.surfaceTexture)
                 surface = s
+                Diag.step("rtc: virtual display")
                 virtualDisplay = projection.createVirtualDisplay(
                     "ShareScreenLocal", width, height, densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, s, null, null
                 )
+                Diag.step("rtc: capturer started")
                 source.capturerObserver.onCapturerStarted(true)
                 textureHelper.startListening(sink)
                 success = true
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Diag.step("rtc: start failed: $e")
             }
             ok.countDown()
         }
@@ -164,8 +171,15 @@ class RtcEngine(
         }
     }
 
+    @Volatile private var firstFrameLogged = false
+
     private fun onFrame(frame: VideoFrame) {
+        try { onFrameUnsafe(frame) } catch (t: Throwable) { Diag.step("rtc: frame error: $t") }
+    }
+
+    private fun onFrameUnsafe(frame: VideoFrame) {
         if (stopped) return
+        if (!firstFrameLogged) { firstFrameLogged = true; Diag.step("rtc: first frame ${frame.rotatedWidth}x${frame.rotatedHeight}") }
         val forced = forcing
         forcing = false
         lastFrameAtMs = SystemClock.elapsedRealtime()
@@ -256,7 +270,14 @@ class RtcEngine(
             if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.countDown()
         }
 
+        // Called from WebRTC's native threads: an exception escaping here would abort the
+        // whole process, so catch everything.
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+            try { connectionChanged(state) } catch (_: Throwable) {}
+        }
+
+        private fun connectionChanged(state: PeerConnection.PeerConnectionState) {
+            Diag.step("rtc: viewer $id $state")
             when (state) {
                 PeerConnection.PeerConnectionState.CONNECTED -> {
                     if (!counted) { counted = true; ShareState.viewers.incrementAndGet() }
@@ -264,7 +285,8 @@ class RtcEngine(
                 PeerConnection.PeerConnectionState.FAILED,
                 PeerConnection.PeerConnectionState.CLOSED -> timer.post { closePeer(this) }
                 PeerConnection.PeerConnectionState.DISCONNECTED -> timer.postDelayed({
-                    if (!closed && pc.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) closePeer(this)
+                    val state = withPc(this) { it.connectionState() }
+                    if (state != null && state != PeerConnection.PeerConnectionState.CONNECTED) closePeer(this)
                 }, 4000)
                 else -> {}
             }
@@ -281,13 +303,23 @@ class RtcEngine(
         override fun onRenegotiationNeeded() {}
     }
 
+    /**
+     * Never call from a WebRTC callback (dispose() there deadlocks). Using a PeerConnection
+     * after dispose() crashes in native code, so every use goes through [withPc], which
+     * shares this lock.
+     */
     private fun closePeer(peer: Peer) {
-        if (peer.closed) return
-        peer.closed = true
-        peers.remove(peer.id)
-        if (peer.counted) ShareState.viewers.decrementAndGet()
-        try { peer.pc.dispose() } catch (_: Exception) {}
+        synchronized(peer) {
+            if (peer.closed) return
+            peer.closed = true
+            peers.remove(peer.id)
+            if (peer.counted) ShareState.viewers.decrementAndGet()
+            try { peer.pc.dispose() } catch (_: Throwable) {}
+        }
     }
+
+    private inline fun <T> withPc(peer: Peer, block: (PeerConnection) -> T): T? =
+        synchronized(peer) { if (peer.closed) null else try { block(peer.pc) } catch (_: Throwable) { null } }
 
     private open class SdpAdapter : SdpObserver {
         val done = CountDownLatch(1)
@@ -300,8 +332,27 @@ class RtcEngine(
         fun await(): Boolean = done.await(5, TimeUnit.SECONDS) && error == null
     }
 
+    /**
+     * Viewers' offers are answered under the read lock; [stop] takes the write lock before
+     * disposing the factory, so nothing touches WebRTC objects after they're freed.
+     */
+    private val lifeLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+
     /** Takes the browser's offer and returns our answer (with all our ICE candidates), or null. */
     fun answer(offerSdp: String): String? {
+        val lock = lifeLock.readLock()
+        if (!lock.tryLock()) return null
+        try {
+            return answerLocked(offerSdp)
+        } catch (t: Throwable) {
+            Diag.step("rtc: answer failed: $t")
+            return null
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun answerLocked(offerSdp: String): String? {
         if (stopped) return null
         if (peers.size >= MAX_PEERS) return null
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -315,6 +366,7 @@ class RtcEngine(
             disableIPv6OnWifi = true
         }
         val peer = Peer(nextPeerId.getAndIncrement())
+        Diag.step("rtc: viewer ${peer.id} offer")
         val pc = factory.createPeerConnection(config, peer) ?: return null
         peer.pc = pc
         peers[peer.id] = peer
@@ -347,9 +399,12 @@ class RtcEngine(
             peer.gathered.await(2, TimeUnit.SECONDS)
             // Close peers that never connect.
             timer.postDelayed({
-                if (!peer.closed && pc.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) closePeer(peer)
+                val state = withPc(peer) { it.connectionState() }
+                if (state != null && state != PeerConnection.PeerConnectionState.CONNECTED) closePeer(peer)
             }, 15000)
-            return pc.localDescription?.description
+            val sdp = withPc(peer) { it.localDescription?.description }
+            Diag.step("rtc: viewer ${peer.id} answered: ${sdp != null}")
+            return sdp
         } catch (_: Exception) {
             closePeer(peer)
             return null
@@ -392,22 +447,26 @@ class RtcEngine(
         val total = AtomicInteger(0)
         val left = AtomicInteger(list.size)
         for (p in list) {
-            try {
-                p.pc.getStats { report ->
-                    var bytes = 0L
-                    for (s in report.statsMap.values) {
-                        if (s.type == "outbound-rtp" && s.members["kind"] == "video") {
-                            bytes += (s.members["bytesSent"] as? Number)?.toLong() ?: 0L
+            val asked = withPc(p) { pc ->
+                pc.getStats { report ->
+                    // WebRTC thread: nothing may throw out of here.
+                    try {
+                        var bytes = 0L
+                        for (s in report.statsMap.values) {
+                            if (s.type == "outbound-rtp" && s.members["kind"] == "video") {
+                                bytes += (s.members["bytesSent"] as? Number)?.toLong() ?: 0L
+                            }
                         }
+                        val delta = if (p.lastBytes in 1..bytes) bytes - p.lastBytes else 0L
+                        p.lastBytes = bytes
+                        total.addAndGet((delta * 8 / 1000).toInt())
+                        if (left.decrementAndGet() == 0) onKbps(total.get())
+                    } catch (_: Throwable) {
                     }
-                    val delta = if (p.lastBytes in 1..bytes) bytes - p.lastBytes else 0L
-                    p.lastBytes = bytes
-                    total.addAndGet((delta * 8 / 1000).toInt())
-                    if (left.decrementAndGet() == 0) onKbps(total.get())
                 }
-            } catch (_: Exception) {
-                if (left.decrementAndGet() == 0) onKbps(total.get())
+                true
             }
+            if (asked == null && left.decrementAndGet() == 0) onKbps(total.get())
         }
     }
 
@@ -495,6 +554,7 @@ class RtcEngine(
     fun stop() {
         if (stopped) return
         stopped = true
+        lifeLock.writeLock().lock() // wait for offers being answered right now
         timer.removeCallbacksAndMessages(null)
         for (p in peers.values.toList()) closePeer(p)
         val done = CountDownLatch(1)

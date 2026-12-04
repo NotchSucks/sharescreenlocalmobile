@@ -116,6 +116,8 @@ class ScreenShareService : Service() {
         if (ShareState.running) return
         stopping = false
         ShareState.lastError = null
+        Diag.clearSteps()
+        Diag.step("start: ${Updater.installedVersionName(this)}, Android ${Build.VERSION.RELEASE}, ${Build.MANUFACTURER} ${Build.MODEL}")
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -156,6 +158,7 @@ class ScreenShareService : Service() {
             return
         }
         projection = mp
+        Diag.step("projection ok")
 
         val frames = FrameHub().also { frameHub = it }
         val audio = if (wantAudio) AudioHub().also { audioHub = it } else null
@@ -174,9 +177,12 @@ class ScreenShareService : Service() {
         val fps = prefs.maxFps.coerceIn(1, 120)
         val (fullW0, fullH0) = realDisplaySize()
         var engine = prefs.engine
+        Diag.step("engine: $engine, ${fullW0}x$fullH0, ${prefs.scalePercent}%, $fps fps")
         if (engine == "webrtc") {
             try {
+                Diag.step("rtc: init")
                 RtcEngine.ensureInitialized(this)
+                Diag.step("rtc: create engine")
                 val hub = VideoHub { rtc?.requestMseKeyFrame() }
                 hub.countsFps = false // fps is counted at capture in this mode
                 val (sw, sh) = scaled(fullW0, fullH0)
@@ -184,7 +190,9 @@ class ScreenShareService : Service() {
                 rtc = RtcEngine(this, mp, hub, fps, target) { w, h -> H264Encoder.bitrateFor(w, h, fps, prefs.jpegQuality) }
                 videoHub = hub
                 capW = sw; capH = sh
+                Diag.step("rtc: engine ready")
             } catch (t: Throwable) {
+                Diag.step("rtc: failed: $t")
                 rtc = null
                 engine = "h264"
             }
@@ -217,7 +225,9 @@ class ScreenShareService : Service() {
         }
         server = srv
         ShareState.running = true
+        Diag.step("server on port ${prefs.port}, mode ${ShareState.mode}")
         startSelfTest(prefs.port)
+        startStatusReports()
 
         acquireWifiLock()
 
@@ -246,6 +256,17 @@ class ScreenShareService : Service() {
         }
         if (audio != null) startAudio(mp, audio)
         updateNotification()
+        Status.send(this)
+    }
+
+    /** Tells the app screen (another process) how sharing is going, once a second. */
+    private fun startStatusReports() {
+        Thread({
+            while (!stopping) {
+                Status.send(this)
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
+            }
+        }, "status").start()
     }
 
     // ---------------------------------------------------------------- capture
@@ -280,7 +301,13 @@ class ScreenShareService : Service() {
         val mp = projection ?: return
         val engine = rtc
         if (engine != null) {
-            if (!engine.start(capW, capH, dpi)) mainHandler.post { fail("Screen capture failed. Try the Fast (MP4) engine in Settings.") }
+            Diag.step("rtc: start capture ${capW}x$capH")
+            if (!engine.start(capW, capH, dpi)) {
+                Diag.step("rtc: capture failed")
+                mainHandler.post { fail("Screen capture failed. Try the Fast (MP4) engine in Settings.") }
+            } else {
+                Diag.step("sharing started")
+            }
             return
         }
         val enc = h264
@@ -290,7 +317,7 @@ class ScreenShareService : Service() {
                     "ShareScreenLocal", enc.width, enc.height, dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     enc.surface, null, captureHandler
-                )
+                ).also { Diag.step("sharing started") }
             } catch (e: Exception) {
                 mainHandler.post { fail("Screen capture failed: ${e.message}") }
                 null
@@ -544,6 +571,7 @@ class ScreenShareService : Service() {
     private fun setPaused(paused: Boolean) {
         if (!ShareState.running) return
         ShareState.paused = paused
+        Status.send(this)
         if (rtc != null) {
             // The WebRTC engine sends its own "paused" picture while ShareState.paused is set.
             updateNotification()
@@ -796,6 +824,7 @@ class ScreenShareService : Service() {
     }
 
     private fun stopSharing() {
+        if (!stopping || ShareState.running) Diag.step("stopped")
         stopping = true
         ShareState.running = false
         ShareState.paused = false
@@ -838,6 +867,7 @@ class ScreenShareService : Service() {
         wifiLock = null
         ShareState.viewers.set(0)
         stopForeground(STOP_FOREGROUND_REMOVE)
+        Status.send(this)
         stopSelf()
     }
 

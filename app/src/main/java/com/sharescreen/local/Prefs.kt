@@ -4,7 +4,9 @@ import android.content.Context
 
 /** User settings, stored in SharedPreferences. */
 class Prefs(context: Context) {
-    private val sp = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    // The screen and the sharing service run in separate processes: re-read changes.
+    @Suppress("DEPRECATION")
+    private val sp = context.getSharedPreferences("settings", Context.MODE_MULTI_PROCESS)
 
     var scalePercent: Int
         get() = sp.getInt("scale", 75)

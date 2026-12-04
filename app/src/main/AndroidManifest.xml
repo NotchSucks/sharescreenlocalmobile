@@ -35,6 +35,7 @@
         <service
             android:name=".ScreenShareService"
             android:exported="false"
+            android:process=":share"
             android:foregroundServiceType="mediaProjection|microphone" />
     </application>
 </manifest>

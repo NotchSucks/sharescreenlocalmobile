@@ -10,6 +10,7 @@ import java.io.StringWriter
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        Diag.init(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             try {
@@ -18,7 +19,7 @@ class App : Application() {
                 val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "?" }
                 File(filesDir, CRASH_FILE).writeText(
                     "ShareScreen Local $version, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), " +
-                        "${Build.MANUFACTURER} ${Build.MODEL}\nThread: ${thread.name}\n\n$sw"
+                        "${Build.MANUFACTURER} ${Build.MODEL}\nThread: ${thread.name}\n\n$sw\nLast steps:\n${Diag.steps(this)}"
                 )
             } catch (_: Exception) {
             }

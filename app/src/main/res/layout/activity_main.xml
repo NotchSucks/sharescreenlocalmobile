@@ -83,6 +83,7 @@
             android:visibility="gone">
 
             <TextView
+                android:id="@+id/crashTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="The app crashed last time"
@@ -91,6 +92,7 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/crashHint"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"

@@ -2,7 +2,10 @@ package com.sharescreen.local
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -12,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.WindowInsets
 import android.widget.AdapterView
@@ -73,6 +77,25 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastQrUrl: String? = null
     private var shownError: String? = null
+    /** Errors found on this side (e.g. the sharing process crashed). */
+    private var localError: String? = null
+    /** When Start was requested and no report has come from the service yet (elapsedRealtime), else 0. */
+    private var startingSince = 0L
+    private var resumed = false
+
+    // While not sharing, a small web server answers on the sharing address, so the QR code
+    // works at any time: viewers see "Waiting for the phone" and the picture starts by itself.
+    private var idleServer: HttpServer? = null
+    private var idlePort = 0
+    private var idleRetryAt = 0L
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            UiState.update(intent)
+            startingSince = 0L
+            refresh()
+        }
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -101,6 +124,7 @@ class MainActivity : Activity() {
         audio = findViewById(R.id.audio)
         settingsLocked = findViewById(R.id.settingsLocked)
         selfTest = findViewById(R.id.selfTest)
+        collectCrashOnLaunch()
         showCrashReport()
         setupUpdates()
         handleInstallStatus(intent)
@@ -134,7 +158,7 @@ class MainActivity : Activity() {
         audio.setOnCheckedChangeListener { _, checked -> prefs.audio = checked }
 
         startStop.setOnClickListener {
-            if (ShareState.running) {
+            if (UiState.running) {
                 startService(Intent(this, ScreenShareService::class.java).setAction(ScreenShareService.ACTION_STOP))
             } else {
                 beginSharing()
@@ -142,7 +166,7 @@ class MainActivity : Activity() {
             handler.postDelayed({ refresh() }, 300)
         }
         pause.setOnClickListener {
-            val action = if (ShareState.paused) ScreenShareService.ACTION_RESUME else ScreenShareService.ACTION_PAUSE
+            val action = if (UiState.paused) ScreenShareService.ACTION_RESUME else ScreenShareService.ACTION_PAUSE
             startService(Intent(this, ScreenShareService::class.java).setAction(action))
             handler.postDelayed({ refresh() }, 200)
         }
@@ -191,7 +215,7 @@ class MainActivity : Activity() {
     private fun startUpdate() {
         val rel = latest ?: return
         if (updating) return
-        if (ShareState.running) {
+        if (UiState.running) {
             Toast.makeText(this, "Stop sharing first, then update.", Toast.LENGTH_LONG).show()
             return
         }
@@ -274,6 +298,8 @@ class MainActivity : Activity() {
         val report = try { file.readText() } catch (_: Exception) { return }
         val card = findViewById<View>(R.id.crashCard)
         findViewById<TextView>(R.id.crashText).text = report
+        val title = report.lineSequence().firstOrNull()?.takeIf { it.startsWith("!") }?.drop(1)
+        findViewById<TextView>(R.id.crashTitle).text = title ?: "The app crashed last time"
         card.visibility = View.VISIBLE
         findViewById<Button>(R.id.crashCopy).setOnClickListener {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -284,6 +310,121 @@ class MainActivity : Activity() {
             file.delete()
             card.visibility = View.GONE
         }
+    }
+
+    /** Adds [text] to the saved crash report (keeps any Java crash the other process wrote). */
+    private fun saveCrashReport(headline: String, text: String) {
+        val file = java.io.File(filesDir, App.CRASH_FILE)
+        val existing = try { if (file.exists()) file.readText() else "" } catch (_: Exception) { "" }
+        try {
+            file.writeText("!$headline\n$text" + if (existing.isNotBlank()) "\n\n----\n$existing" else "")
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * After the app was closed by a crash (native crashes included, Android 11+), save the
+     * report, and if WebRTC was in use, switch to the MP4 engine so the next try works.
+     */
+    private fun collectCrashOnLaunch() {
+        val serviceUp = shareServiceRunning()
+        val report = Diag.collectExitReport(this)
+        val unfinishedRtc = !serviceUp && Diag.lastRunWasUnfinishedWebRtc(this)
+        if (report == null && !unfinishedRtc) return
+        val steps = Diag.steps(this)
+        val switched = unfinishedRtc && switchAwayFromWebRtc()
+        if (unfinishedRtc) Diag.step("stopped (crash handled)")
+        val headline = if (switched) "WebRTC crashed: switched to the MP4 engine" else "The app crashed last time"
+        saveCrashReport(
+            headline,
+            (if (switched) "The WebRTC engine crashed on this phone, so the app now uses the Fast (MP4) engine. You can switch back in Settings.\n\n" else "") +
+                (report?.text ?: "") + "\nLast steps:\n" + steps
+        )
+    }
+
+    /** Sets the engine to MP4 if it was WebRTC; true if it changed. */
+    private fun switchAwayFromWebRtc(): Boolean {
+        if (prefs.engine != "webrtc") return false
+        prefs.engine = "h264"
+        if (::engine.isInitialized) engine.setSelection(ENGINES.indexOfFirst { it.first == 1 })
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun shareServiceRunning(): Boolean = try {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        am.getRunningServices(50).any { it.service.className == ScreenShareService::class.java.name && it.foreground }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** The sharing process ended without stopping normally (crash, or killed by Android). */
+    private fun onShareDied() {
+        val steps = Diag.steps(this)
+        if (steps.contains("stopped")) {
+            // It stopped normally; we only missed its last report.
+            UiState.running = false
+            startingSince = 0L
+            return
+        }
+        UiState.running = false
+        UiState.receivedAt = 0L
+        startingSince = 0L
+        val wasRtc = steps.contains("engine: webrtc")
+        val switched = wasRtc && switchAwayFromWebRtc()
+        Diag.step("stopped (crash handled)")
+        val msg = if (switched) {
+            "The WebRTC engine crashed on this phone, so the app switched to the Fast (MP4) engine. Tap Start sharing to try again."
+        } else {
+            "Sharing stopped unexpectedly. Tap Start sharing to try again; if it keeps happening, pick another engine in Settings."
+        }
+        localError = msg
+        // Give Android a moment to record how the process ended, then save the report.
+        handler.postDelayed({
+            val report = Diag.collectExitReport(this)
+            saveCrashReport(
+                if (switched) "WebRTC crashed: switched to the MP4 engine" else "Sharing crashed",
+                msg + "\n\n" + (report?.text ?: "") + "\nLast steps:\n" + steps
+            )
+            showCrashReport()
+        }, 1500)
+        refresh()
+    }
+
+    /** Called every second: notices when the sharing process is gone without saying so. */
+    private fun checkShareHealth() {
+        val now = SystemClock.elapsedRealtime()
+        if (startingSince > 0L) {
+            if (now - startingSince > 6000 && !shareServiceRunning()) onShareDied()
+            else if (now - startingSince > 30000) startingSince = 0L
+            return
+        }
+        if (UiState.running && now - UiState.receivedAt > 3500 && !shareServiceRunning()) onShareDied()
+    }
+
+    // ---------------------------------------------------------------- idle server
+
+    private fun updateIdleServer() {
+        val want = resumed && !UiState.running && startingSince == 0L
+        val p = prefs.port
+        if (!want || (idleServer != null && idlePort != p)) stopIdleServer()
+        if (!want || idleServer != null) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < idleRetryAt) return
+        try {
+            val html = assets.open("index.html").use { it.readBytes() }
+            val srv = HttpServer(p, prefs.pin, html, FrameHub(), null, 48000, 2)
+            srv.start()
+            idleServer = srv
+            idlePort = p
+        } catch (_: Exception) {
+            idleRetryAt = now + 2000 // the sharing service may still hold the port for a moment
+        }
+    }
+
+    private fun stopIdleServer() {
+        idleServer?.stop()
+        idleServer = null
     }
 
     private fun applyInsets() {
@@ -315,13 +456,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        val filter = IntentFilter(Status.ACTION)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(statusReceiver, filter)
+        // Reports may have been missed while in the background: check the service directly.
+        if (UiState.running && !shareServiceRunning()) onShareDied()
+        if (!UiState.running && startingSince == 0L && shareServiceRunning()) UiState.running = true
         handler.post(ticker)
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
+        try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
         handler.removeCallbacks(ticker)
         saveTextSettings()
+        stopIdleServer()
     }
 
     private fun saveTextSettings(): Boolean {
@@ -344,7 +495,8 @@ class MainActivity : Activity() {
 
     private fun beginSharing() {
         if (!saveTextSettings()) return
-        ShareState.lastError = null
+        localError = null
+        UiState.error = null
         shownError = null
         val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -390,6 +542,11 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Sharing cancelled.", Toast.LENGTH_SHORT).show()
             return
         }
+        // Hand the port over to the sharing service.
+        startingSince = SystemClock.elapsedRealtime()
+        stopIdleServer()
+        UiState.error = null
+        localError = null
         val intent = Intent(this, ScreenShareService::class.java)
             .setAction(ScreenShareService.ACTION_START)
             .putExtra(ScreenShareService.EXTRA_RESULT_CODE, resultCode)
@@ -397,6 +554,7 @@ class MainActivity : Activity() {
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
         } catch (e: Exception) {
+            startingSince = 0L
             Toast.makeText(this, "Could not start sharing: ${e.message}", Toast.LENGTH_LONG).show()
         }
         handler.postDelayed({ refresh() }, 500)
@@ -405,27 +563,46 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- UI refresh
 
     private fun refresh() {
-        val running = ShareState.running
-        val paused = ShareState.paused
-        val viewers = ShareState.viewers.get()
-        val portNum = if (running) ShareState.port else (port.text.toString().toIntOrNull() ?: prefs.port)
+        checkShareHealth()
+        updateIdleServer()
+        val running = UiState.running
+        val starting = !running && startingSince > 0L
+        val paused = UiState.paused
+        val viewers = UiState.viewers
+        val portNum = when {
+            running -> UiState.port
+            idleServer != null -> idlePort
+            else -> port.text.toString().toIntOrNull() ?: prefs.port
+        }
 
         if (running) {
             status.text = if (paused) "Paused" else "Sharing"
             status.setTextColor(if (paused) getColor(R.color.muted) else getColor(R.color.live))
             val v = when (viewers) { 0 -> "No one is watching yet"; 1 -> "1 viewer watching"; else -> "$viewers viewers watching" }
-            val f = ShareState.currentFps()
+            val f = UiState.fps
             val parts = mutableListOf(v)
             if (!paused) parts += if (f > 0) "$f fps" else "screen still"
-            val kbps = ShareState.currentKbps()
+            val kbps = UiState.kbps
             if (!paused && kbps > 0) parts += String.format("%.1f Mbps", kbps / 1000.0)
-            if (ShareState.bitrateLimited) parts += "busy Wi-Fi: quality lowered"
-            if (ShareState.audioActive) parts += "sound on"
+            if (UiState.limited) parts += "busy Wi-Fi: quality lowered"
+            if (UiState.audio) parts += "sound on"
+            when (UiState.mode) {
+                "webrtc" -> parts += "WebRTC"
+                "h264" -> parts += "MP4"
+                "jpeg" -> parts += "JPEG"
+            }
             statusDetail.text = parts.joinToString(" · ")
             startStop.text = "Stop sharing"
             startStop.setBackgroundResource(R.drawable.btn_danger)
             pause.visibility = View.VISIBLE
             pause.text = if (paused) "Resume" else "Pause (hide screen)"
+        } else if (starting) {
+            status.text = "Starting…"
+            status.setTextColor(getColor(R.color.text))
+            statusDetail.text = "Getting the screen ready."
+            startStop.text = "Start sharing"
+            startStop.setBackgroundResource(R.drawable.btn_primary)
+            pause.visibility = View.GONE
         } else {
             status.text = "Not sharing"
             status.setTextColor(getColor(R.color.text))
@@ -435,16 +612,16 @@ class MainActivity : Activity() {
             pause.visibility = View.GONE
         }
 
-        val err = ShareState.lastError
-        if (err != null) {
+        val err = localError ?: UiState.error
+        if (err != null && !running) {
             statusDetail.text = err
-            if (err != shownError) {
-                shownError = err
-                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
-            }
+        }
+        if (err != null && err != shownError) {
+            shownError = err
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show()
         }
 
-        val enabled = !running
+        val enabled = !running && !starting
         for (v in listOf(engine, resolution, quality, fps, pin, port)) v.isEnabled = enabled
         audio.isEnabled = enabled && Build.VERSION.SDK_INT >= 29
         settingsLocked.visibility = if (running) View.VISIBLE else View.GONE
@@ -454,19 +631,15 @@ class MainActivity : Activity() {
             addresses.text = "Not connected.\nJoin a Wi-Fi network or turn on Hotspot."
             addresses.setTextColor(getColor(R.color.danger))
             setQr(null)
-        } else if (!running) {
-            // Only show the address and QR once the server is actually running, so nobody
-            // scans it too early and gets "can't connect".
-            addresses.setTextColor(getColor(R.color.muted))
-            addresses.text = "Tap Start sharing first.\nThe address and QR code appear here."
-            setQr(null)
         } else {
             addresses.setTextColor(getColor(R.color.accent))
-            addresses.text = addrs.joinToString("\n") { "${it.label}:\nhttp://${it.ip}:$portNum" }
+            val list = addrs.joinToString("\n") { "${it.label}:\nhttp://${it.ip}:$portNum" }
+            addresses.text = if (running) list
+            else "$list\n\nViewers can open this now: the picture appears by itself when you tap Start sharing."
             setQr("http://${addrs.first().ip}:$portNum")
         }
 
-        val ok = ShareState.selfTestOk
+        val ok = UiState.selfTestOk
         if (!running || ok == null) {
             selfTest.visibility = View.GONE
         } else {
@@ -479,7 +652,7 @@ class MainActivity : Activity() {
                     "Some routers block phones from reaching each other; if so, use this phone's hotspot instead."
             } else {
                 selfTest.setTextColor(getColor(R.color.danger))
-                selfTest.text = "✗ Self-test failed: the server doesn't answer at ${ShareState.selfTestDetail}. " +
+                selfTest.text = "✗ Self-test failed: the server doesn't answer at ${UiState.selfTestDetail}. " +
                     "Stop and start sharing again, or pick another port in Settings."
             }
         }
