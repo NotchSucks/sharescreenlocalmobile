@@ -177,6 +177,7 @@ class ScreenShareService : Service() {
         }
         server = srv
         ShareState.running = true
+        startSelfTest(prefs.port)
 
         acquireWifiLock()
 
@@ -510,6 +511,56 @@ class ScreenShareService : Service() {
         t.start()
     }
 
+    // ---------------------------------------------------------------- self-test
+
+    /**
+     * Every few seconds, connect to our own server through each local address, the same
+     * way a viewer would. This tells the user whether a problem is on this phone or in
+     * the network (e.g. a router that blocks devices from reaching each other).
+     */
+    private fun startSelfTest(port: Int) {
+        ShareState.selfTestOk = null
+        ShareState.selfTestDetail = null
+        Thread({
+            while (!stopping) {
+                val addrs = NetUtil.localAddresses()
+                if (addrs.isEmpty()) {
+                    ShareState.selfTestOk = null
+                    ShareState.selfTestDetail = null
+                } else {
+                    val failed = addrs.filter { !probe(it.ip, port) }
+                    ShareState.selfTestOk = failed.isEmpty()
+                    ShareState.selfTestDetail = failed.joinToString(", ") { "${it.ip}:$port" }
+                }
+                var waited = 0
+                while (!stopping && waited < 8000) {
+                    try { Thread.sleep(250) } catch (_: InterruptedException) { return@Thread }
+                    waited += 250
+                }
+            }
+        }, "self-test").start()
+    }
+
+    private fun probe(ip: String, port: Int): Boolean = try {
+        java.net.Socket().use { s ->
+            s.connect(java.net.InetSocketAddress(ip, port), 2000)
+            s.soTimeout = 3000
+            s.getOutputStream().write("GET /info HTTP/1.1\r\nHost: $ip\r\nConnection: close\r\n\r\n".toByteArray())
+            s.getOutputStream().flush()
+            val head = ByteArray(12)
+            var n = 0
+            val input = s.getInputStream()
+            while (n < head.size) {
+                val r = input.read(head, n, head.size - n)
+                if (r < 0) break
+                n += r
+            }
+            String(head, 0, n, Charsets.ISO_8859_1).startsWith("HTTP/1.1 200")
+        }
+    } catch (_: Exception) {
+        false
+    }
+
     // ---------------------------------------------------------------- lifecycle
 
     private fun acquireWifiLock() {
@@ -535,6 +586,8 @@ class ScreenShareService : Service() {
         ShareState.running = false
         ShareState.paused = false
         ShareState.audioActive = false
+        ShareState.selfTestOk = null
+        ShareState.selfTestDetail = null
         synchronized(bitmapLock) { bitmapLock.notifyAll() }
         server?.stop(); server = null
         frameHub?.close(); frameHub = null

@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var port: EditText
     private lateinit var audio: Switch
     private lateinit var settingsLocked: TextView
+    private lateinit var selfTest: TextView
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastQrUrl: String? = null
@@ -91,6 +92,8 @@ class MainActivity : Activity() {
         port = findViewById(R.id.port)
         audio = findViewById(R.id.audio)
         settingsLocked = findViewById(R.id.settingsLocked)
+        selfTest = findViewById(R.id.selfTest)
+        showCrashReport()
 
         applyInsets()
 
@@ -129,6 +132,24 @@ class MainActivity : Activity() {
             val action = if (ShareState.paused) ScreenShareService.ACTION_RESUME else ScreenShareService.ACTION_PAUSE
             startService(Intent(this, ScreenShareService::class.java).setAction(action))
             handler.postDelayed({ refresh() }, 200)
+        }
+    }
+
+    private fun showCrashReport() {
+        val file = java.io.File(filesDir, App.CRASH_FILE)
+        if (!file.exists()) return
+        val report = try { file.readText() } catch (_: Exception) { return }
+        val card = findViewById<View>(R.id.crashCard)
+        findViewById<TextView>(R.id.crashText).text = report
+        card.visibility = View.VISIBLE
+        findViewById<Button>(R.id.crashCopy).setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("ShareScreen Local crash report", report))
+            Toast.makeText(this, "Crash report copied. Paste it in a message.", Toast.LENGTH_LONG).show()
+        }
+        findViewById<Button>(R.id.crashDismiss).setOnClickListener {
+            file.delete()
+            card.visibility = View.GONE
         }
     }
 
@@ -297,10 +318,34 @@ class MainActivity : Activity() {
             addresses.text = "Not connected.\nJoin a Wi-Fi network or turn on Hotspot."
             addresses.setTextColor(getColor(R.color.danger))
             setQr(null)
+        } else if (!running) {
+            // Only show the address and QR once the server is actually running, so nobody
+            // scans it too early and gets "can't connect".
+            addresses.setTextColor(getColor(R.color.muted))
+            addresses.text = "Tap Start sharing first.\nThe address and QR code appear here."
+            setQr(null)
         } else {
             addresses.setTextColor(getColor(R.color.accent))
             addresses.text = addrs.joinToString("\n") { "${it.label}:\nhttp://${it.ip}:$portNum" }
             setQr("http://${addrs.first().ip}:$portNum")
+        }
+
+        val ok = ShareState.selfTestOk
+        if (!running || ok == null) {
+            selfTest.visibility = View.GONE
+        } else {
+            selfTest.visibility = View.VISIBLE
+            if (ok) {
+                selfTest.setTextColor(getColor(R.color.live))
+                selfTest.text = "✓ Self-test passed: the sharing server answers on this phone.\n" +
+                    "If a viewer still can't connect: check they're on the same Wi-Fi (not mobile data or a guest network), " +
+                    "type the address exactly with http:// and the :$portNum part, and turn off any VPN. " +
+                    "Some routers block phones from reaching each other; if so, use this phone's hotspot instead."
+            } else {
+                selfTest.setTextColor(getColor(R.color.danger))
+                selfTest.text = "✗ Self-test failed: the server doesn't answer at ${ShareState.selfTestDetail}. " +
+                    "Stop and start sharing again, or pick another port in Settings."
+            }
         }
     }
 
