@@ -14,16 +14,26 @@ object ShareState {
 
     private var countWindowStart = System.nanoTime()
     private var countInWindow = 0
+    private var bytesInWindow = 0L
+    /** Video data rate actually produced (kilobits per second). */
+    @Volatile var kbps = 0
+    /** True while the rate controller has lowered quality because the network is busy. */
+    @Volatile var bitrateLimited = false
 
-    /** Called for every frame sent; measures the real frames per second. */
+    fun currentKbps(): Int = if (currentFps() == 0) 0 else kbps
+
+    /** Called for every frame sent; measures the real frames per second and data rate. */
     @Synchronized
-    fun onFrameSent() {
+    fun onFrameSent(bytes: Int = 0) {
         countInWindow++
+        bytesInWindow += bytes
         lastFrameAtMs = android.os.SystemClock.elapsedRealtime()
         val now = System.nanoTime()
         val elapsed = now - countWindowStart
         if (elapsed >= 1_000_000_000L) {
             fps = (countInWindow * 1_000_000_000L / elapsed).toInt()
+            kbps = (bytesInWindow * 8 * 1_000_000L / elapsed).toInt() // bits*1e9/ns/1000
+            bytesInWindow = 0
             countInWindow = 0
             countWindowStart = now
         }

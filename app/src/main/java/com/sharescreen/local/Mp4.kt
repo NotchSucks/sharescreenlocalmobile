@@ -149,8 +149,20 @@ object Mp4 {
 
     /** One frame as moof + mdat. [sample] is in MP4 format (see [toSample]). */
     fun fragment(sequence: Int, baseTime: Long, duration: Int, keyFrame: Boolean, sample: ByteArray): ByteArray {
+        val header = fragmentHeader(sequence, baseTime, duration, keyFrame, sample.size)
+        val out = ByteArray(header.size + sample.size)
+        System.arraycopy(header, 0, out, 0, header.size)
+        System.arraycopy(sample, 0, out, header.size, sample.size)
+        return out
+    }
+
+    /**
+     * moof + mdat header for one frame (108 bytes). The sample bytes follow directly, so the
+     * server can write the shared frame data to each viewer without copying it.
+     */
+    fun fragmentHeader(sequence: Int, baseTime: Long, duration: Int, keyFrame: Boolean, sampleSize: Int): ByteArray {
         val moofSize = 8 + 16 + (8 + 16 + 20 + 32) // moof(mfhd, traf(tfhd, tfdt v1, trun))
-        val out = ByteArray(moofSize + 8 + sample.size)
+        val out = ByteArray(moofSize + 8)
         var p = 0
         fun i32(v: Int) { out[p] = (v ushr 24).toByte(); out[p + 1] = (v ushr 16).toByte(); out[p + 2] = (v ushr 8).toByte(); out[p + 3] = v.toByte(); p += 4 }
         fun tag(s: String) { for (c in s) out[p++] = c.code.toByte() }
@@ -161,10 +173,9 @@ object Mp4 {
         i32(20); tag("tfdt"); i32(0x01000000); i32((baseTime ushr 32).toInt()); i32(baseTime.toInt())
         i32(32); tag("trun"); i32(0x000701); i32(1)                       // offset, duration, size, flags
         i32(moofSize + 8)                                                 // data offset (to mdat payload)
-        i32(duration); i32(sample.size)
+        i32(duration); i32(sampleSize)
         i32(if (keyFrame) 0x02000000 else 0x01010000)
-        i32(8 + sample.size); tag("mdat")
-        System.arraycopy(sample, 0, out, p, sample.size)
+        i32(8 + sampleSize); tag("mdat")
         return out
     }
 }

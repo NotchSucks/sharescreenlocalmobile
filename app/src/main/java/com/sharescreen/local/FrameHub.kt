@@ -29,7 +29,7 @@ class FrameHub {
         lock.notifyAll()
     }
 
-    private fun countFrame() = ShareState.onFrameSent()
+    private fun countFrame() = ShareState.onFrameSent(frame?.size ?: 0)
 
     fun latest(): ByteArray? = synchronized(lock) { frame }
 

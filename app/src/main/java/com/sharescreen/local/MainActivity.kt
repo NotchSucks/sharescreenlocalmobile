@@ -100,6 +100,8 @@ class MainActivity : Activity() {
         settingsLocked = findViewById(R.id.settingsLocked)
         selfTest = findViewById(R.id.selfTest)
         showCrashReport()
+        setupUpdates()
+        handleInstallStatus(intent)
 
         applyInsets()
 
@@ -139,6 +141,125 @@ class MainActivity : Activity() {
             val action = if (ShareState.paused) ScreenShareService.ACTION_RESUME else ScreenShareService.ACTION_PAUSE
             startService(Intent(this, ScreenShareService::class.java).setAction(action))
             handler.postDelayed({ refresh() }, 200)
+        }
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    private var latest: Updater.Release? = null
+    @Volatile private var updating = false
+
+    private fun setupUpdates() {
+        val versionLine = findViewById<TextView>(R.id.versionLine)
+        versionLine.text = "Version ${Updater.installedVersionName(this)} · Check for updates"
+        versionLine.setOnClickListener { checkForUpdates(manual = true) }
+        findViewById<Button>(R.id.updateButton).setOnClickListener { startUpdate() }
+        checkForUpdates(manual = false)
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        val versionLine = findViewById<TextView>(R.id.versionLine)
+        if (manual) versionLine.text = "Checking for updates…"
+        Thread {
+            val rel = Updater.fetchLatest()
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                val current = Updater.installedVersionCode(this)
+                versionLine.text = "Version ${Updater.installedVersionName(this)} · Check for updates"
+                when {
+                    rel == null -> if (manual) Toast.makeText(this, "Couldn't check for updates. Updates need an internet connection.", Toast.LENGTH_LONG).show()
+                    rel.versionCode > current -> showUpdate(rel)
+                    manual -> Toast.makeText(this, "You have the newest version.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdate(rel: Updater.Release) {
+        latest = rel
+        findViewById<View>(R.id.updateCard).visibility = View.VISIBLE
+        findViewById<TextView>(R.id.updateTitle).text = "Update available: ${rel.tag}"
+        findViewById<TextView>(R.id.updateText).text =
+            "You have ${Updater.installedVersionName(this)}. The download uses the internet (about 0.1 MB)."
+    }
+
+    private fun startUpdate() {
+        val rel = latest ?: return
+        if (updating) return
+        if (ShareState.running) {
+            Toast.makeText(this, "Stop sharing first, then update.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "Allow ShareScreen Local to install updates, then come back and tap Update now.", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {
+            }
+            return
+        }
+        updating = true
+        val button = findViewById<Button>(R.id.updateButton)
+        button.isEnabled = false
+        button.text = "Downloading…"
+        Thread {
+            try {
+                val apk = Updater.download(this, rel) { pct -> runOnUiThread { button.text = "Downloading… $pct%" } }
+                runOnUiThread { button.text = "Installing…" }
+                Updater.install(this, apk)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    updating = false
+                    button.isEnabled = true
+                    button.text = "Update now"
+                    Toast.makeText(this, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleInstallStatus(intent)
+    }
+
+    private fun handleInstallStatus(intent: Intent?) {
+        if (intent?.action != Updater.ACTION_INSTALL_STATUS) return
+        val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, Int.MIN_VALUE)
+        val button = findViewById<Button>(R.id.updateButton)
+        when (status) {
+            android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION") intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                }
+                if (confirm != null) {
+                    try { startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+                }
+            }
+            android.content.pm.PackageInstaller.STATUS_SUCCESS -> {
+                updating = false
+                Toast.makeText(this, "Updated!", Toast.LENGTH_SHORT).show()
+            }
+            else -> {
+                updating = false
+                button.isEnabled = true
+                button.text = "Update now"
+                val msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
+                val conflict = status == android.content.pm.PackageInstaller.STATUS_FAILURE_CONFLICT ||
+                    msg.contains("signature", ignoreCase = true) || msg.contains("conflict", ignoreCase = true)
+                val text = if (conflict) {
+                    "This update can't replace the installed app (different signature). Uninstall the app once, then install the new version from the release page."
+                } else if (status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED) {
+                    "Update cancelled."
+                } else {
+                    "Update failed. $msg"
+                }
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -291,6 +412,9 @@ class MainActivity : Activity() {
             val f = ShareState.currentFps()
             val parts = mutableListOf(v)
             if (!paused) parts += if (f > 0) "$f fps" else "screen still"
+            val kbps = ShareState.currentKbps()
+            if (!paused && kbps > 0) parts += String.format("%.1f Mbps", kbps / 1000.0)
+            if (ShareState.bitrateLimited) parts += "busy Wi-Fi: quality lowered"
             if (ShareState.audioActive) parts += "sound on"
             statusDetail.text = parts.joinToString(" · ")
             startStop.text = "Stop sharing"

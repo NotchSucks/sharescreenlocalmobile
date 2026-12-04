@@ -161,6 +161,7 @@ class HttpServer(
                     append("\"audio\":").append(ok && audio != null && ShareState.audioActive).append(',')
                     append("\"viewers\":").append(ShareState.viewers.get()).append(',')
                     append("\"fps\":").append(ShareState.currentFps()).append(',')
+                    append("\"kbps\":").append(ShareState.currentKbps()).append(',')
                     append("\"mode\":\"").append(if (video != null) "h264" else "jpeg").append("\",")
                     append("\"device\":\"").append(jsonEscape(Build.MODEL ?: "Android")).append("\"")
                     append("}")
@@ -170,6 +171,7 @@ class HttpServer(
             "/stream" -> {
                 if (!pinOk(req)) { Thread.sleep(400); sendSimple(out, 403, "Forbidden", "text/plain", "Wrong PIN".toByteArray()); return }
                 socket.soTimeout = 0
+                tuneForMedia(socket, TOS_VIDEO)
                 streamMjpeg(out)
             }
             "/video" -> {
@@ -177,6 +179,7 @@ class HttpServer(
                 val hub = video
                 if (hub == null) { sendSimple(out, 404, "Not Found", "text/plain", "Video mode is JPEG".toByteArray()); return }
                 socket.soTimeout = 0
+                tuneForMedia(socket, TOS_VIDEO)
                 streamVideo(out, hub)
             }
             "/audio" -> {
@@ -186,6 +189,7 @@ class HttpServer(
                     sendSimple(out, 404, "Not Found", "text/plain", "Audio is off".toByteArray()); return
                 }
                 socket.soTimeout = 0
+                tuneForMedia(socket, TOS_AUDIO)
                 streamAudio(out, hub)
             }
             "/snapshot.jpg" -> {
@@ -280,7 +284,8 @@ class HttpServer(
                 val dur = if (lastPts < 0) maxDur
                 else ((f.ptsUs - lastPts) * Mp4.TIMESCALE / 1_000_000L).toInt().coerceIn(minDur, maxDur)
                 lastPts = f.ptsUs
-                out.write(Mp4.fragment(seq++, base, dur, f.keyFrame, f.sample))
+                out.write(Mp4.fragmentHeader(seq++, base, dur, f.keyFrame, f.sample.size))
+                out.write(f.sample)
                 out.flush()
                 base += dur
             }
@@ -315,10 +320,22 @@ class HttpServer(
         }
     }
 
+    /**
+     * Marks packets so Wi-Fi routers put them in their video/voice priority queues (WMM),
+     * and keeps the kernel send buffer small so a congested link shows up in our own queue
+     * (where we can drop frames and lower the bitrate) instead of as growing delay.
+     */
+    private fun tuneForMedia(socket: Socket, tos: Int) {
+        try { socket.trafficClass = tos } catch (_: Exception) {}
+        try { socket.sendBufferSize = 256 * 1024 } catch (_: Exception) {}
+    }
+
     private fun jsonEscape(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
 
     companion object {
         private const val BOUNDARY = "sslframe"
         private const val MAX_CONNECTIONS = 64
+        private const val TOS_VIDEO = 0xA0 // DSCP CS5 -> WMM video
+        private const val TOS_AUDIO = 0xB8 // DSCP EF  -> WMM voice
     }
 }

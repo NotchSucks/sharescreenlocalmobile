@@ -232,6 +232,7 @@
     var v = info.viewers === 1 ? "1 viewer" : info.viewers + " viewers";
     var parts = [info.paused ? "Paused" : "Live", info.device, v];
     if (!info.paused && info.fps > 0) parts.push(info.fps + " fps");
+    if (!info.paused && info.kbps > 0) parts.push((info.kbps / 1000).toFixed(1) + " Mbps");
     return parts.join(" · ");
   }
 

@@ -25,23 +25,32 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # Optional: add these repository secrets to sign every build with the same key,
-      # so new versions install over old ones. Without them a temporary key is used.
+      # Signing: add a repository secret KEYSTORE_BASE64 (a base64-encoded .jks with store and
+      # key password "sharescreenlocal", alias "sharescreen") so every build is signed with the
+      # same key and the in-app updater can install updates in place. KEYSTORE_PASSWORD,
+      # KEY_ALIAS and KEY_PASSWORD secrets override those defaults. Without KEYSTORE_BASE64 a
+      # temporary key is used.
       - name: Prepare signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          K_ALIAS: ${{ secrets.KEY_ALIAS }}
+          K_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=${KS_PASS:-sharescreenlocal}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${K_ALIAS:-sharescreen}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${K_PASS:-sharescreenlocal}" >> "$GITHUB_ENV"
+            echo "Signing with the repository key."
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret: signing with a temporary key (in-app updates won't install over this build)."
           fi
 
       - name: Build
         env:
           VERSION_CODE: ${{ github.run_number }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           set -o pipefail

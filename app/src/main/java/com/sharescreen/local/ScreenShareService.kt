@@ -217,7 +217,7 @@ class ScreenShareService : Service() {
         }, handler)
 
         handler.post { startCapture(fullW0, fullH0) }
-        if (h264 == null) startEncoder()
+        if (h264 == null) startEncoder() else startRateControl()
         if (audio != null) startAudio(mp, audio)
         updateNotification()
     }
@@ -522,6 +522,41 @@ class ScreenShareService : Service() {
             synchronized(bitmapLock) { dirty = latestBitmap != null; bitmapLock.notifyAll() }
         }
         updateNotification()
+    }
+
+    /**
+     * Adapts the encoder bitrate to the network: if a viewer's queue backs up or a viewer
+     * had to skip ahead, the bitrate drops quickly; when everyone keeps up it climbs back
+     * slowly to the target from the settings. Keeps the picture smooth on busy Wi-Fi.
+     */
+    private fun startRateControl() {
+        Thread({
+            var calm = 0
+            while (!stopping) {
+                try { Thread.sleep(500) } catch (_: InterruptedException) { return@Thread }
+                val enc = h264 ?: continue
+                val hub = videoHub ?: continue
+                if (ShareState.paused || hub.viewerCount() == 0) { hub.takeDrops(); calm = 0; continue }
+                val fps = prefs.maxFps.coerceIn(1, 120)
+                val drops = hub.takeDrops()
+                val backlog = hub.maxBacklog()
+                val target = enc.targetBitrate
+                val floor = maxOf(800_000, target / 6)
+                if (drops > 0 || backlog > maxOf(4, fps / 6)) {
+                    enc.setBitrate(maxOf(floor, (enc.currentBitrate * 0.7).toInt()))
+                    calm = 0
+                } else if (backlog <= 2) {
+                    calm++
+                    if (calm >= 4 && enc.currentBitrate < target) { // ~2 s of smooth sending
+                        enc.setBitrate(minOf(target, (enc.currentBitrate * 1.15).toInt() + 100_000))
+                        calm = 2
+                    }
+                } else {
+                    calm = 0
+                }
+                ShareState.bitrateLimited = enc.currentBitrate < target
+            }
+        }, "rate-control").start()
     }
 
     /**

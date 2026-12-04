@@ -19,6 +19,11 @@ class H264Encoder private constructor(
     private val hub: VideoHub,
 ) {
     @Volatile private var running = true
+    /** Bitrate chosen from the settings; the rate controller may lower it temporarily. */
+    var targetBitrate = 0
+        private set
+    @Volatile var currentBitrate = 0
+        private set
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
     private var configured = false
@@ -67,7 +72,11 @@ class H264Encoder private constructor(
                 }
                 val surface = codec.createInputSurface()
                 codec.start()
-                H264Encoder(codec, surface, w, h, hub).also { it.thread.start() }
+                H264Encoder(codec, surface, w, h, hub).also {
+                    it.targetBitrate = bitrate
+                    it.currentBitrate = bitrate
+                    it.thread.start()
+                }
             } catch (e: Exception) {
                 try { codec?.release() } catch (_: Exception) {}
                 null
@@ -86,6 +95,8 @@ class H264Encoder private constructor(
             if (extras) {
                 f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 f.setInteger(MediaFormat.KEY_PRIORITY, 0) // real time
+                // Tell the encoder how fast frames come so it runs its clocks high enough.
+                f.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                 if (Build.VERSION.SDK_INT >= 26) f.setInteger(MediaFormat.KEY_LATENCY, 1)
                 if (Build.VERSION.SDK_INT >= 29) {
                     f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // B-frames add delay
@@ -93,6 +104,15 @@ class H264Encoder private constructor(
                 }
             }
             return f
+        }
+    }
+
+    fun setBitrate(bps: Int) {
+        if (!running || bps == currentBitrate) return
+        try {
+            codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            currentBitrate = bps
+        } catch (_: Exception) {
         }
     }
 

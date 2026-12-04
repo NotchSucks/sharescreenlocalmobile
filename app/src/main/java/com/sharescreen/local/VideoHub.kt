@@ -9,7 +9,7 @@ class VideoHub(private val requestKeyFrame: () -> Unit) {
     class Frame(val sample: ByteArray, val keyFrame: Boolean, val ptsUs: Long)
 
     class Viewer {
-        val queue = ArrayBlockingQueue<Frame>(120)
+        val queue = ArrayBlockingQueue<Frame>(60)
         /** A viewer can only start (or recover) at a key frame. */
         @Volatile var needKeyFrame = true
         fun poll(timeoutMs: Long): Frame? = queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
@@ -58,8 +58,16 @@ class VideoHub(private val requestKeyFrame: () -> Unit) {
 
     fun unregister(v: Viewer) { viewers.remove(v) }
 
+    private val drops = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** Frames waiting for the slowest viewer. */
+    fun maxBacklog(): Int = viewers.maxOfOrNull { it.queue.size } ?: 0
+    fun viewerCount(): Int = viewers.size
+    /** Number of times a viewer fell too far behind since the last call. */
+    fun takeDrops(): Int = drops.getAndSet(0)
+
     fun publish(frame: Frame) {
-        ShareState.onFrameSent()
+        ShareState.onFrameSent(frame.sample.size)
         for (v in viewers) {
             if (v.needKeyFrame && !frame.keyFrame) continue
             if (!v.queue.offer(frame)) {
@@ -67,6 +75,7 @@ class VideoHub(private val requestKeyFrame: () -> Unit) {
                 // from the next key frame instead of letting the delay grow.
                 v.queue.clear()
                 v.needKeyFrame = true
+                drops.incrementAndGet()
                 requestKeyFrame()
             }
         }
