@@ -124,7 +124,7 @@ class ScreenShareService : Service() {
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= 29) {
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                if (wantAudio) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (wantAudio && Build.VERSION.SDK_INT >= 30) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 startForeground(NOTIFICATION_ID, notification, type)
             } else {
                 startForeground(NOTIFICATION_ID, notification)

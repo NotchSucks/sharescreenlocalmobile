@@ -1,0 +1,55 @@
+# ShareScreen Local
+
+Share an Android phone's screen with other phones, tablets, laptops or TVs **on the same
+Wi-Fi or hotspot**. Nothing goes over the internet, so it uses **no mobile data**.
+Viewers don't install anything; they open a web address in their browser.
+
+## Download
+
+Get **ShareScreenLocal.apk** from the latest release:
+https://github.com/NotchSucks/sharescreenlocalmobile/releases/latest/download/ShareScreenLocal.apk
+
+Open it on the phone, then allow "Install unknown apps" for your browser or file manager if Android asks.
+
+## How to use
+
+1. Put the sharing phone and viewers on the same Wi-Fi.
+   No Wi-Fi? Turn on the sharing phone's **Hotspot** (mobile data can stay off) and have viewers join it.
+2. Open **ShareScreen Local** and tap **Start sharing**, then allow screen capture.
+3. Viewers scan the QR code or type the address shown (for example `http://192.168.1.23:8080`)
+   into any browser.
+
+### Features
+- Works in any browser: Chrome, Safari (iPhone/iPad), Firefox, Edge, and smart TV browsers.
+- Several viewers at once.
+- Optional **PIN** so only people you tell can watch.
+- **Pause** hides your screen without disconnecting viewers (also from the notification).
+- Optional **sound** sharing (Android 10+; only from apps that allow capture, e.g. most games and video players
+  but not some protected apps). Viewers tap "Sound" to hear it.
+- Resolution, quality and frame-rate settings for slow networks or to save battery.
+- Follows screen rotation.
+
+### Limits
+- Apps with copy protection (Netflix, some banking apps) appear black. That's Android's rule.
+- Guest Wi-Fi networks often block devices from seeing each other. Use the main network or the hotspot.
+- About 0.2–0.5 s delay: good for showing things, not for fast competitive gaming.
+
+## Building
+
+GitHub Actions (`.github/workflows/build.yml`) builds a release APK on every push and publishes it
+as a GitHub release. To build locally: `./gradlew assembleRelease` with the Android SDK (API 35) installed.
+
+### Stable signing (optional)
+Without signing secrets each build uses a temporary key, so installing a newer build requires
+uninstalling the old one first. To keep one key, create a keystore and add these repository secrets:
+`KEYSTORE_BASE64` (the .jks file, base64), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
+
+```
+keytool -genkeypair -v -keystore release.jks -alias sharescreen -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 release.jks   # paste the output into KEYSTORE_BASE64
+```
+
+## How it works
+MediaProjection captures the screen into an ImageReader; frames are JPEG-encoded at the chosen
+frame rate and served by a small built-in HTTP server as an MJPEG stream (`/stream`). Sound uses
+AudioPlaybackCapture and is streamed as raw PCM (`/audio`), played in the page with the Web Audio API.
