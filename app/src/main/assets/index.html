@@ -126,7 +126,9 @@
 
   function describe(info) {
     var v = info.viewers === 1 ? "1 viewer" : info.viewers + " viewers";
-    return (info.paused ? "Paused" : "Live") + " · " + info.device + " · " + v;
+    var parts = [info.paused ? "Paused" : "Live", info.device, v];
+    if (!info.paused && info.fps > 0) parts.push(info.fps + " fps");
+    return parts.join(" · ");
   }
 
   // Checks the phone every 3 seconds and (re)connects when needed.

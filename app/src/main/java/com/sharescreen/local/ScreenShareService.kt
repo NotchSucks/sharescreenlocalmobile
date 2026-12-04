@@ -68,7 +68,7 @@ class ScreenShareService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
-    private var encoderThread: Thread? = null
+    private var encoderThreads: List<Thread> = emptyList()
     private var audioThread: Thread? = null
     private var server: HttpServer? = null
     private var frameHub: FrameHub? = null
@@ -85,6 +85,9 @@ class ScreenShareService : Service() {
     private var latestBitmap: Bitmap? = null
     private var tightBuffer: ByteBuffer? = null
     @Volatile private var dirty = false
+    private var captureSeq = 0L // guarded by bitmapLock
+    private val paceLock = Object()
+    private var nextSlotNs = 0L // guarded by paceLock
     @Volatile private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -276,7 +279,7 @@ class ScreenShareService : Service() {
 
     @SuppressLint("WrongConstant")
     private fun newReader(w: Int, h: Int): ImageReader {
-        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         reader.setOnImageAvailableListener({ r -> onImage(r) }, captureHandler)
         return reader
     }
@@ -336,38 +339,82 @@ class ScreenShareService : Service() {
         }
     }
 
+    /**
+     * Encodes frames to JPEG. At high frame rates one thread can't keep up (a JPEG
+     * takes several ms), so several workers encode different frames in parallel.
+     * A shared clock spaces them out so together they stay within the fps limit, and
+     * a sequence number makes sure an older frame never replaces a newer one.
+     */
     private fun startEncoder() {
-        val t = Thread({
-            val out = ByteArrayOutputStream(256 * 1024)
-            while (!stopping) {
-                val started = SystemClock.elapsedRealtime()
-                var jpeg: ByteArray? = null
-                synchronized(bitmapLock) {
-                    while (!dirty && !stopping) {
-                        try { bitmapLock.wait(1000) } catch (_: InterruptedException) { return@Thread }
+        val fps = prefs.maxFps.coerceIn(1, 120)
+        val cores = Runtime.getRuntime().availableProcessors()
+        val workers = when {
+            fps >= 120 -> minOf(4, maxOf(1, cores - 2))
+            fps >= 60 -> minOf(3, maxOf(1, cores - 2))
+            fps >= 30 -> 2
+            else -> 1
+        }
+        val intervalNs = 1_000_000_000L / fps
+        val threads = mutableListOf<Thread>()
+        repeat(workers) { index ->
+            val t = Thread({
+                val out = ByteArrayOutputStream(256 * 1024)
+                var own: Bitmap? = null
+                while (!stopping) {
+                    // 1) Wait for our time slot.
+                    val slot: Long
+                    synchronized(paceLock) {
+                        val now = System.nanoTime()
+                        slot = maxOf(now, nextSlotNs)
+                        nextSlotNs = slot + intervalNs
                     }
-                    if (stopping) return@Thread
-                    val bmp = latestBitmap
-                    dirty = false
-                    if (bmp != null && !ShareState.paused) {
+                    val waitNs = slot - System.nanoTime()
+                    if (waitNs > 0) {
+                        try { Thread.sleep(waitNs / 1_000_000, (waitNs % 1_000_000).toInt()) } catch (_: InterruptedException) { break }
+                    }
+                    // 2) Take a copy of the newest screen picture.
+                    var seq = 0L
+                    synchronized(bitmapLock) {
+                        while (!dirty && !stopping) {
+                            try { bitmapLock.wait(1000) } catch (_: InterruptedException) { return@Thread }
+                        }
+                        if (stopping) return@Thread
+                        dirty = false
+                        val src = latestBitmap
+                        if (src != null && !ShareState.paused) {
+                            if (workers == 1) {
+                                own = src // single worker: encode in place, no copy needed
+                            } else {
+                                var b = own
+                                if (b == null || b.width != src.width || b.height != src.height) {
+                                    b?.recycle()
+                                    b = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                                    own = b
+                                }
+                                Canvas(b!!).drawBitmap(src, 0f, 0f, null)
+                            }
+                            seq = ++captureSeq
+                        }
+                        if (workers == 1 && seq != 0L) {
+                            out.reset()
+                            own!!.compress(Bitmap.CompressFormat.JPEG, prefs.jpegQuality.coerceIn(20, 95), out)
+                        }
+                    }
+                    if (seq == 0L) continue
+                    // 3) Encode (outside the lock when using several workers) and publish.
+                    if (workers > 1) {
                         out.reset()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, prefs.jpegQuality.coerceIn(20, 95), out)
-                        jpeg = out.toByteArray()
+                        own!!.compress(Bitmap.CompressFormat.JPEG, prefs.jpegQuality.coerceIn(20, 95), out)
                     }
+                    if (!ShareState.paused) frameHub?.publishIfNewer(seq, out.toByteArray())
                 }
-                jpeg?.let { frameHub?.publish(it) }
-                // Respect the frame-rate limit. Changes that arrive meanwhile set `dirty`
-                // and are picked up on the next loop, so the last frame is never lost.
-                val minInterval = 1000L / prefs.maxFps.coerceIn(1, 60)
-                val spent = SystemClock.elapsedRealtime() - started
-                if (spent < minInterval) {
-                    try { Thread.sleep(minInterval - spent) } catch (_: InterruptedException) { return@Thread }
-                }
-            }
-        }, "jpeg-encoder")
-        t.priority = Thread.NORM_PRIORITY + 1
-        encoderThread = t
-        t.start()
+                if (workers > 1) own?.recycle()
+            }, "jpeg-encoder-$index")
+            t.priority = Thread.NORM_PRIORITY + 1
+            threads += t
+        }
+        encoderThreads = threads
+        threads.forEach { it.start() }
     }
 
     private fun pausedFrame(): ByteArray {
@@ -396,10 +443,12 @@ class ScreenShareService : Service() {
         ShareState.paused = paused
         if (paused) {
             val frame = pausedFrame()
-            frameHub?.publish(frame)
+            frameHub?.publishIfNewer(synchronized(bitmapLock) { ++captureSeq }, frame)
             // A frame that was being encoded when we paused could slip out after this
             // one, so send the paused picture once more shortly after.
-            mainHandler.postDelayed({ if (ShareState.running && ShareState.paused) frameHub?.publish(frame) }, 400)
+            mainHandler.postDelayed({
+                if (ShareState.running && ShareState.paused) frameHub?.publishIfNewer(synchronized(bitmapLock) { ++captureSeq }, frame)
+            }, 400)
         } else {
             // Re-send the current screen right away.
             synchronized(bitmapLock) { dirty = latestBitmap != null; bitmapLock.notifyAll() }
@@ -490,7 +539,7 @@ class ScreenShareService : Service() {
         server?.stop(); server = null
         frameHub?.close(); frameHub = null
         audioHub?.close(); audioHub = null
-        encoderThread?.interrupt(); encoderThread = null
+        encoderThreads.forEach { it.interrupt() }; encoderThreads = emptyList()
         audioThread = null // exits on its own once `stopping` is set
         val handler = captureHandler
         val vd = virtualDisplay

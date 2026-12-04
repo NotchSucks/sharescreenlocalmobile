@@ -157,6 +157,7 @@ class HttpServer(
                     append("\"paused\":").append(ShareState.paused).append(',')
                     append("\"audio\":").append(ok && audio != null && ShareState.audioActive).append(',')
                     append("\"viewers\":").append(ShareState.viewers.get()).append(',')
+                    append("\"fps\":").append(ShareState.currentFps()).append(',')
                     append("\"device\":\"").append(jsonEscape(Build.MODEL ?: "Android")).append("\"")
                     append("}")
                 }

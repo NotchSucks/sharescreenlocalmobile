@@ -35,7 +35,16 @@ class MainActivity : Activity() {
 
         val RESOLUTIONS = listOf(100 to "Full (sharpest, more data)", 75 to "High", 60 to "Medium (recommended)", 45 to "Low", 33 to "Very low (slow Wi-Fi)")
         val QUALITIES = listOf(90 to "Best", 80 to "High", 70 to "Normal (recommended)", 55 to "Low", 40 to "Lowest")
-        val FPS = listOf(30 to "30 fps (smooth)", 20 to "20 fps (recommended)", 15 to "15 fps", 10 to "10 fps (saves battery)", 5 to "5 fps (slides, documents)")
+        val FPS = listOf(
+            120 to "120 fps (experimental: fastest phones, Low resolution)",
+            90 to "90 fps (fast phones, Low resolution)",
+            60 to "60 fps (very smooth, Medium or Low resolution)",
+            30 to "30 fps (smooth)",
+            20 to "20 fps (recommended)",
+            15 to "15 fps",
+            10 to "10 fps (saves battery)",
+            5 to "5 fps (slides, documents)",
+        )
     }
 
     private lateinit var prefs: Prefs
@@ -87,7 +96,17 @@ class MainActivity : Activity() {
 
         setupSpinner(resolution, RESOLUTIONS, prefs.scalePercent) { prefs.scalePercent = it }
         setupSpinner(quality, QUALITIES, prefs.jpegQuality) { prefs.jpegQuality = it }
-        setupSpinner(fps, FPS, prefs.maxFps) { prefs.maxFps = it }
+        setupSpinner(fps, FPS, prefs.maxFps) { picked ->
+            if (picked >= 60 && picked != prefs.maxFps) {
+                Toast.makeText(
+                    this,
+                    "High frame rates need a fast phone and good Wi-Fi. Use Medium or Low resolution. " +
+                        "The app shows the real fps while sharing.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            prefs.maxFps = picked
+        }
         pin.setText(prefs.pin)
         port.setText(prefs.port.toString())
         audio.isChecked = prefs.audio
@@ -241,7 +260,11 @@ class MainActivity : Activity() {
             status.text = if (paused) "Paused" else "Sharing"
             status.setTextColor(if (paused) getColor(R.color.muted) else getColor(R.color.live))
             val v = when (viewers) { 0 -> "No one is watching yet"; 1 -> "1 viewer watching"; else -> "$viewers viewers watching" }
-            statusDetail.text = if (ShareState.audioActive) "$v · sound on" else v
+            val f = ShareState.currentFps()
+            val parts = mutableListOf(v)
+            if (!paused) parts += if (f > 0) "$f fps" else "screen still"
+            if (ShareState.audioActive) parts += "sound on"
+            statusDetail.text = parts.joinToString(" · ")
             startStop.text = "Stop sharing"
             startStop.setBackgroundResource(R.drawable.btn_danger)
             pause.visibility = View.VISIBLE

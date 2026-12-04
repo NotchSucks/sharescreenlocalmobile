@@ -8,6 +8,13 @@ object ShareState {
     @Volatile var paused = false
     @Volatile var audioActive = false
     @Volatile var port = 8080
+    /** Frames actually sent per second (measured). */
+    @Volatile var fps = 0
+    @Volatile var lastFrameAtMs = 0L
+
+    /** Measured fps, or 0 when nothing changed on screen recently. */
+    fun currentFps(): Int =
+        if (android.os.SystemClock.elapsedRealtime() - lastFrameAtMs > 1500) 0 else fps
     @Volatile var lastError: String? = null
     val viewers = AtomicInteger(0)
 }

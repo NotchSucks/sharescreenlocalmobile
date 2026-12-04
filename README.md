@@ -26,7 +26,11 @@ Open it on the phone, then allow "Install unknown apps" for your browser or file
 - **Pause** hides your screen without disconnecting viewers (also from the notification).
 - Optional **sound** sharing (Android 10+; only from apps that allow capture, e.g. most games and video players
   but not some protected apps). Viewers tap "Sound" to hear it.
-- Resolution, quality and frame-rate settings for slow networks or to save battery.
+- Frame rates from 5 up to **60, 90 and 120 fps**. Several encoder threads work in parallel at high
+  frame rates; the app and the viewer page show the real fps being sent. 60+ fps needs a fast phone,
+  good Wi-Fi and Medium/Low resolution, and viewers only see as many fps as their screen refreshes
+  (most screens are 60 Hz; 120 needs a 120 Hz viewer screen).
+- Resolution and quality settings for slow networks or to save battery.
 - Follows screen rotation.
 
 ### Limits
