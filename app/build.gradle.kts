@@ -15,6 +15,8 @@ android {
         targetSdk = 35
         versionCode = ciVersionCode
         versionName = "1.0.$ciVersionCode"
+        // Phones only (WebRTC's native library is large; skip emulator ABIs).
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
@@ -54,4 +56,5 @@ android {
 
 dependencies {
     implementation("com.google.zxing:core:3.5.3")
+    implementation("io.github.webrtc-sdk:android:150.7871.09")
 }

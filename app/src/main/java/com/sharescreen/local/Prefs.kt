@@ -26,10 +26,10 @@ class Prefs(context: Context) {
         get() = sp.getInt("port", 8080)
         set(v) = sp.edit().putInt("port", v).apply()
 
-    /** "h264" = hardware video (fast), "jpeg" = compatible mode for old browsers. */
+    /** "webrtc" (lowest delay), "h264" (MP4 stream) or "jpeg" (compatible mode for old browsers). */
     var engine: String
-        get() = sp.getString("engine", "h264") ?: "h264"
-        set(v) = sp.edit().putString("engine", v).apply()
+        get() = sp.getString("engine2", "webrtc") ?: "webrtc"
+        set(v) = sp.edit().putString("engine2", v).apply()
 
     var audio: Boolean
         get() = sp.getBoolean("audio", false)

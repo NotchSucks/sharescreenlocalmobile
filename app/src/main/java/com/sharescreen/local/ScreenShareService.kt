@@ -75,6 +75,7 @@ class ScreenShareService : Service() {
     private var audioHub: AudioHub? = null
     private var videoHub: VideoHub? = null
     @Volatile private var h264: H264Encoder? = null
+    @Volatile private var rtc: RtcEngine? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     // Capture size (already scaled) and the full-resolution size it was derived from.
@@ -168,10 +169,27 @@ class ScreenShareService : Service() {
         } catch (e: Exception) {
             "<h1>Viewer page missing</h1>".toByteArray()
         }
-        // Prefer the hardware H.264 encoder; fall back to JPEG if this phone can't do it.
+        // Engines, best first: WebRTC (+ MP4 fallback for other browsers), then MP4-only
+        // hardware H.264, then JPEG. Each falls back to the next if this phone can't do it.
         val fps = prefs.maxFps.coerceIn(1, 120)
         val (fullW0, fullH0) = realDisplaySize()
-        if (prefs.engine == "h264") {
+        var engine = prefs.engine
+        if (engine == "webrtc") {
+            try {
+                RtcEngine.ensureInitialized(this)
+                val hub = VideoHub { rtc?.requestMseKeyFrame() }
+                hub.countsFps = false // fps is counted at capture in this mode
+                val (sw, sh) = scaled(fullW0, fullH0)
+                val target = H264Encoder.bitrateFor(sw, sh, fps, prefs.jpegQuality)
+                rtc = RtcEngine(this, mp, hub, fps, target) { w, h -> H264Encoder.bitrateFor(w, h, fps, prefs.jpegQuality) }
+                videoHub = hub
+                capW = sw; capH = sh
+            } catch (t: Throwable) {
+                rtc = null
+                engine = "h264"
+            }
+        }
+        if (engine == "h264") {
             val hub = VideoHub { h264?.requestKeyFrame() }
             val (ew, eh) = encoderSize(fullW0, fullH0)
             val enc = H264Encoder.create(ew, eh, fps, H264Encoder.bitrateFor(ew, eh, fps, prefs.jpegQuality), hub)
@@ -183,8 +201,12 @@ class ScreenShareService : Service() {
                 ShareState.lastError = "Fast video isn't available on this phone, so compatible (JPEG) mode is used."
             }
         }
-        ShareState.mode = if (h264 != null) "h264" else "jpeg"
-        val srv = HttpServer(prefs.port, prefs.pin, html, frames, audio, SAMPLE_RATE, CHANNELS, videoHub, fps)
+        ShareState.mode = when { rtc != null -> "webrtc"; h264 != null -> "h264"; else -> "jpeg" }
+        val rtcEngine = rtc
+        val srv = HttpServer(
+            prefs.port, prefs.pin, html, frames, audio, SAMPLE_RATE, CHANNELS, videoHub, fps,
+            if (rtcEngine != null) { offer -> rtcEngine.answer(offer) } else null
+        )
         try {
             srv.start()
         } catch (e: Exception) {
@@ -217,7 +239,11 @@ class ScreenShareService : Service() {
         }, handler)
 
         handler.post { startCapture(fullW0, fullH0) }
-        if (h264 == null) startEncoder() else startRateControl()
+        when {
+            rtc != null -> startRtcStats()
+            h264 != null -> { startRateControl(); startEncoderWatchdog() }
+            else -> startEncoder()
+        }
         if (audio != null) startAudio(mp, audio)
         updateNotification()
     }
@@ -252,6 +278,11 @@ class ScreenShareService : Service() {
     /** Runs on the capture thread. */
     private fun startCapture(fullW: Int, fullH: Int) {
         val mp = projection ?: return
+        val engine = rtc
+        if (engine != null) {
+            if (!engine.start(capW, capH, dpi)) mainHandler.post { fail("Screen capture failed. Try the Fast (MP4) engine in Settings.") }
+            return
+        }
         val enc = h264
         if (enc != null) {
             virtualDisplay = try {
@@ -291,13 +322,13 @@ class ScreenShareService : Service() {
      * Runs on the capture thread. Replaces the H.264 encoder (new size, or after a pause).
      * Viewers' streams end and their pages reconnect automatically within a moment.
      */
-    private fun restartH264(w: Int, h: Int) {
+    private fun restartH264(w: Int, h: Int, startAt: Int = h264?.candidateIndex ?: 0) {
         val vd = virtualDisplay ?: return
         val hub = videoHub ?: return
         val old = h264 ?: return
         val fps = prefs.maxFps.coerceIn(1, 120)
         hub.reset()
-        val enc = H264Encoder.create(w, h, fps, H264Encoder.bitrateFor(w, h, fps, prefs.jpegQuality), hub) ?: return
+        val enc = H264Encoder.create(w, h, fps, H264Encoder.bitrateFor(w, h, fps, prefs.jpegQuality), hub, startAt) ?: return
         try {
             vd.resize(w, h, dpi)
             vd.surface = enc.surface
@@ -310,8 +341,17 @@ class ScreenShareService : Service() {
 
     /** Runs on the capture thread. */
     private fun resizeCapture(fullW: Int, fullH: Int) {
-        val vd = virtualDisplay ?: return
+        val vd = virtualDisplay
+        if (vd == null && rtc == null) return
         if (fullW <= 0 || fullH <= 0) return
+        val engine = rtc
+        if (engine != null) {
+            val (w, h) = scaled(fullW, fullH)
+            capW = w; capH = h
+            engine.resize(w, h)
+            return
+        }
+        if (vd == null) return
         if (h264 != null) {
             val (ew, eh) = encoderSize(fullW, fullH)
             if (ew != capW || eh != capH) restartH264(ew, eh)
@@ -504,6 +544,11 @@ class ScreenShareService : Service() {
     private fun setPaused(paused: Boolean) {
         if (!ShareState.running) return
         ShareState.paused = paused
+        if (rtc != null) {
+            // The WebRTC engine sends its own "paused" picture while ShareState.paused is set.
+            updateNotification()
+            return
+        }
         if (h264 != null) {
             captureHandler?.post { setPausedH264(paused) }
             updateNotification()
@@ -522,6 +567,38 @@ class ScreenShareService : Service() {
             synchronized(bitmapLock) { dirty = latestBitmap != null; bitmapLock.notifyAll() }
         }
         updateNotification()
+    }
+
+    /** WebRTC mode: measure the data rate sent to viewers once a second. */
+    private fun startRtcStats() {
+        Thread({
+            while (!stopping) {
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
+                rtc?.pollStats { kbps -> ShareState.rtcKbps = kbps }
+            }
+        }, "rtc-stats").start()
+    }
+
+    /**
+     * Some phones' encoders accept the settings but never produce a frame. If nothing comes
+     * out within a few seconds, switch to the next encoder on the phone.
+     */
+    private fun startEncoderWatchdog() {
+        captureHandler?.postDelayed(object : Runnable {
+            var tries = 0
+            override fun run() {
+                val enc = h264 ?: return
+                if (stopping || ShareState.paused) return
+                if (enc.outputFrames > 0) return
+                tries++
+                if (tries > 4) {
+                    ShareState.lastError = "The video encoder isn't working on this phone. Choose the Compatible engine in Settings."
+                    return
+                }
+                restartH264(enc.width, enc.height, enc.candidateIndex + 1)
+                captureHandler?.postDelayed(this, 3000)
+            }
+        }, 3000)
     }
 
     /**
@@ -732,6 +809,10 @@ class ScreenShareService : Service() {
         encoderThreads.forEach { it.interrupt() }; encoderThreads = emptyList()
         audioThread = null // exits on its own once `stopping` is set
         videoHub?.close(); videoHub = null
+        val engine = rtc
+        rtc = null
+        if (engine != null) Thread({ try { engine.stop() } catch (_: Exception) {} }, "rtc-stop").start()
+        ShareState.rtcKbps = 0
         val enc = h264
         h264 = null
         val handler = captureHandler

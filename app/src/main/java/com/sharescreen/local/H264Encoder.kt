@@ -24,6 +24,12 @@ class H264Encoder private constructor(
         private set
     @Volatile var currentBitrate = 0
         private set
+    /** Which entry of [candidates] this is, so a watchdog can try the next one. */
+    var candidateIndex = 0
+        private set
+    /** Encoded frames produced so far (a watchdog checks the encoder really works). */
+    @Volatile var outputFrames = 0L
+        private set
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
     private var configured = false
@@ -59,28 +65,49 @@ class H264Encoder private constructor(
             return bps.coerceIn(1_500_000L, 30_000_000L).toInt()
         }
 
-        fun create(w: Int, h: Int, fps: Int, bitrate: Int, hub: VideoHub): H264Encoder? {
-            var codec: MediaCodec? = null
-            return try {
-                codec = MediaCodec.createEncoderByType(MIME)
+        /**
+         * H.264 encoders on this phone, hardware first. Some vendor encoders fail on certain
+         * settings, so we can move on to the next one (scrcpy issue #7098).
+         */
+        fun candidates(): List<String> = try {
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals(MIME, ignoreCase = true) } }
+            fun isSoftware(i: MediaCodecInfo): Boolean =
+                if (Build.VERSION.SDK_INT >= 29) i.isSoftwareOnly
+                else i.name.startsWith("OMX.google.") || i.name.startsWith("c2.android.")
+            list.sortedBy { if (isSoftware(it)) 1 else 0 }.map { it.name }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        /**
+         * Creates an encoder, trying [startAt]-th candidate onwards; each with the low-latency
+         * options first and then the bare essentials. [attempt] reports which one worked.
+         */
+        fun create(w: Int, h: Int, fps: Int, bitrate: Int, hub: VideoHub, startAt: Int = 0): H264Encoder? {
+            val names = candidates()
+            val attempts = ArrayList<Pair<String?, Boolean>>()
+            if (names.isEmpty()) { attempts += null to true; attempts += null to false }
+            for (n in names.drop(startAt)) { attempts += n to true; attempts += n to false }
+            for ((index, a) in attempts.withIndex()) {
+                val (name, extras) = a
+                var codec: MediaCodec? = null
                 try {
-                    codec.configure(format(w, h, fps, bitrate, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                } catch (e: Exception) {
-                    // Some encoders reject optional keys; retry with the essentials only.
-                    codec.reset()
-                    codec.configure(format(w, h, fps, bitrate, false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MIME)
+                    codec.configure(format(w, h, fps, bitrate, extras), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val surface = codec.createInputSurface()
+                    codec.start()
+                    return H264Encoder(codec, surface, w, h, hub).also {
+                        it.targetBitrate = bitrate
+                        it.currentBitrate = bitrate
+                        it.candidateIndex = startAt + index / 2
+                        it.thread.start()
+                    }
+                } catch (_: Exception) {
+                    try { codec?.release() } catch (_: Exception) {}
                 }
-                val surface = codec.createInputSurface()
-                codec.start()
-                H264Encoder(codec, surface, w, h, hub).also {
-                    it.targetBitrate = bitrate
-                    it.currentBitrate = bitrate
-                    it.thread.start()
-                }
-            } catch (e: Exception) {
-                try { codec?.release() } catch (_: Exception) {}
-                null
             }
+            return null
         }
 
         private fun format(w: Int, h: Int, fps: Int, bitrate: Int, extras: Boolean): MediaFormat {
@@ -176,6 +203,7 @@ class H264Encoder private constructor(
                                 nals.any { Mp4.nalType(it) == 5 }
                             val sample = Mp4.toSample(nals)
                             if (sample.isNotEmpty() && configured) {
+                                outputFrames++
                                 hub.publish(VideoHub.Frame(sample, key, info.presentationTimeUs))
                             }
                         }

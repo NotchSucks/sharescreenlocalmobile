@@ -122,9 +122,115 @@
     } catch (e) { return false; }
   }
 
-  function startVideo(mode) {
+  // ---------------------------------------------------------------- WebRTC
+  // Lowest delay: UDP with fast loss recovery and the browser's real-time video path.
+  // If it can't connect, we fall back to the MP4 stream (/video) automatically.
+  var rtc = null, rtcFailed = false;
+
+  function canRtc() { return !!(window.RTCPeerConnection && window.fetch); }
+
+  function waitIce(pc, ms) {
+    return new Promise(function (resolve) {
+      if (pc.iceGatheringState === "complete") return resolve();
+      var t = setTimeout(resolve, ms);
+      pc.addEventListener("icegatheringstatechange", function () {
+        if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+      });
+    });
+  }
+
+  function preferCodecs(transceiver) {
+    try {
+      if (!transceiver.setCodecPreferences || !RTCRtpReceiver.getCapabilities) return;
+      var codecs = RTCRtpReceiver.getCapabilities("video").codecs.slice();
+      function rank(c) {
+        var m = c.mimeType.toLowerCase();
+        if (m === "video/h264") return (c.sdpFmtpLine || "").indexOf("packetization-mode=1") >= 0 ? 0 : 1; // hardware on both ends
+        if (m === "video/vp8") return 2;
+        if (m === "video/rtx" || m === "video/red" || m === "video/ulpfec") return 3;
+        return 4;
+      }
+      codecs.sort(function (a, b) { return rank(a) - rank(b); });
+      transceiver.setCodecPreferences(codecs);
+    } catch (e) {}
+  }
+
+  function startRtc() {
+    var session = { dead: false, pc: null, gotFrame: false };
+    rtc = session;
+    vid.hidden = false; img.hidden = true;
+    vid.muted = true; vid.playsInline = true;
+    var pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" });
+    session.pc = pc;
+    var tr = pc.addTransceiver("video", { direction: "recvonly" });
+    preferCodecs(tr);
+    pc.ontrack = function (e) {
+      // Ask for the smallest possible jitter buffer: show frames as soon as they arrive.
+      try { e.receiver.jitterBufferTarget = 0; } catch (err) {}
+      try { e.receiver.playoutDelayHint = 0; } catch (err) {}
+      vid.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      var p = vid.play(); if (p && p.catch) p.catch(function () {});
+    };
+    pc.onconnectionstatechange = function () {
+      if (session.dead) return;
+      var st = pc.connectionState;
+      if (st === "failed" || st === "closed") {
+        if (!session.gotFrame) rtcFailed = true; // never worked here: use MP4 from now on
+        restartVideo();
+      } else if (st === "disconnected") {
+        setTimeout(function () { if (!session.dead && pc.connectionState === "disconnected") restartVideo(); }, 3000);
+      }
+    };
+    pc.createOffer().then(function (offer) {
+      return pc.setLocalDescription(offer);
+    }).then(function () {
+      return waitIce(pc, 1500);
+    }).then(function () {
+      return fetch("/rtc?" + q(), { method: "POST", body: pc.localDescription.sdp, headers: { "Content-Type": "application/sdp" } });
+    }).then(function (r) {
+      if (!r.ok) throw new Error("rtc " + r.status);
+      return r.text();
+    }).then(function (answer) {
+      if (session.dead) return;
+      return pc.setRemoteDescription({ type: "answer", sdp: answer });
+    }).catch(function () {
+      if (session.dead) return;
+      rtcFailed = true;
+      restartVideo();
+    });
+    // No picture within 7 s: WebRTC is blocked here (some networks/browsers). Fall back.
+    setTimeout(function () {
+      if (!session.dead && !session.gotFrame) { rtcFailed = true; restartVideo(); }
+    }, 7000);
+  }
+
+  // For diagnostics from the browser console: __ssl.pc().getStats()
+  window.__ssl = { pc: function () { return rtc && rtc.pc; } };
+
+  function stopRtc() {
+    if (!rtc) return;
+    rtc.dead = true;
+    try { rtc.pc.close(); } catch (e) {}
+    rtc = null;
+    try { vid.srcObject = null; } catch (e) {}
+  }
+
+  function onVideoFrame() {
+    lastFrameAt = Date.now();
+    if (rtc) rtc.gotFrame = true;
+    if (online) hideOverlay();
+  }
+  vid.addEventListener("playing", onVideoFrame);
+  vid.addEventListener("timeupdate", function () { if (rtc && vid.currentTime > 0) onVideoFrame(); });
+  vid.addEventListener("resize", function () { if (rtc && vid.videoWidth) onVideoFrame(); });
+
+  function startVideo(mode, info) {
     videoOn = true;
     lastFrameAt = 0;
+    if (mode === "webrtc") {
+      if (canRtc() && !rtcFailed) { startRtc(); return; }
+      if (info && info.mse) mode = "h264"; // fallback: MP4 stream from the same phone
+    }
     if (mode === "h264") {
       if (!canH264()) {
         videoOn = false;
@@ -143,6 +249,7 @@
   function stopVideo() {
     videoOn = false;
     img.removeAttribute("src");
+    stopRtc();
     if (h264) {
       h264.dead = true;
       try { h264.ctrl.abort(); } catch (e) {}
@@ -230,7 +337,8 @@
 
   function describe(info) {
     var v = info.viewers === 1 ? "1 viewer" : info.viewers + " viewers";
-    var parts = [info.paused ? "Paused" : "Live", info.device, v];
+    var how = rtc ? "WebRTC" : (h264 ? "MP4" : "JPEG");
+    var parts = [info.paused ? "Paused" : "Live", info.device, v, how];
     if (!info.paused && info.fps > 0) parts.push(info.fps + " fps");
     if (!info.paused && info.kbps > 0) parts.push((info.kbps / 1000).toFixed(1) + " Mbps");
     return parts.join(" · ");
@@ -260,7 +368,7 @@
       setState(info.paused ? "warn" : "live", describe(info));
       if (!videoOn || !wasOnline) {
         showWait("Connecting…", "Starting the picture.");
-        startVideo(info.mode);
+        startVideo(info.mode, info);
       } else if (lastFrameAt) {
         hideOverlay();
       }

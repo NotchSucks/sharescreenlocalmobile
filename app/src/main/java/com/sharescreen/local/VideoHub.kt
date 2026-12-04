@@ -39,7 +39,11 @@ class VideoHub(private val requestKeyFrame: () -> Unit) {
         lock.notifyAll()
     }
 
+    /** Called when a viewer wants video, so an on-demand encoder can start. */
+    @Volatile var onDemand: (() -> Unit)? = null
+
     fun awaitConfig(timeoutMs: Long): AvcConfig? = synchronized(lock) {
+        onDemand?.invoke()
         val deadline = System.currentTimeMillis() + timeoutMs
         while (config == null && !closed) {
             val left = deadline - System.currentTimeMillis()
@@ -66,8 +70,11 @@ class VideoHub(private val requestKeyFrame: () -> Unit) {
     /** Number of times a viewer fell too far behind since the last call. */
     fun takeDrops(): Int = drops.getAndSet(0)
 
+    /** False when frames are already counted elsewhere (WebRTC mode). */
+    @Volatile var countsFps = true
+
     fun publish(frame: Frame) {
-        ShareState.onFrameSent(frame.sample.size)
+        if (countsFps) ShareState.onFrameSent(frame.sample.size) else ShareState.onBytesSent(frame.sample.size)
         for (v in viewers) {
             if (v.needKeyFrame && !frame.keyFrame) continue
             if (!v.queue.offer(frame)) {

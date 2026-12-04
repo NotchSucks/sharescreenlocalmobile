@@ -65,12 +65,19 @@ base64 -w0 release.jks   # paste the output as KEYSTORE_BASE64
 Without the secret every build gets a temporary key, so updating needs an uninstall first.
 
 ## How it works
-**Fast mode (default):** MediaProjection draws the screen straight into the phone's hardware H.264
-encoder (no CPU copies). Each encoded frame is wrapped as a fragmented-MP4 fragment and streamed
-from `/video`; the viewer page plays it with Media Source Extensions (ManagedMediaSource on
-iPhone/iPad), so the viewer also decodes in hardware. The player stays at the live edge (about
-50 ms of buffer) and new viewers start from a key frame on request.
+**Fastest (default): WebRTC.** MediaProjection draws the screen into a GPU texture
+(SurfaceTexture), which goes straight to WebRTC's hardware H.264 encoder and out as RTP over UDP.
+Lost Wi-Fi packets are re-sent individually (no TCP head-of-line stalls), WebRTC's congestion
+control adapts the bitrate, packets are DSCP-marked for Wi-Fi priority queues, and the browser's
+real-time video path shows frames with a ~10 ms jitter buffer. Signaling is a single HTTP
+request (`POST /rtc`, offer in, answer out; no STUN/TURN, local network only). Works on plain
+`http://` pages.
 
-**Compatible mode:** frames are JPEG-encoded by parallel worker threads and served as MJPEG
-(`/stream`), for very old browsers. Sound uses
-AudioPlaybackCapture and is streamed as raw PCM (`/audio`), played in the page with the Web Audio API.
+**Automatic fallback: MP4 stream.** If WebRTC can't connect in a browser, the page switches to
+`/video`: the same GPU frames are drawn into a second hardware H.264 encoder (only while such
+viewers exist), wrapped as fragmented MP4 and played with Media Source Extensions.
+
+**Other engines (Settings):** "Fast: MP4 video stream" sends the screen straight into the
+hardware encoder for `/video` only; "Compatible: JPEG" streams MJPEG for very old browsers.
+If an encoder accepts its settings but produces no frames (some vendor encoders), the app
+moves on to the next encoder on the phone automatically.

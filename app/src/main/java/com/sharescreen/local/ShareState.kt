@@ -20,7 +20,13 @@ object ShareState {
     /** True while the rate controller has lowered quality because the network is busy. */
     @Volatile var bitrateLimited = false
 
-    fun currentKbps(): Int = if (currentFps() == 0) 0 else kbps
+    /** Data rate to WebRTC viewers, from WebRTC statistics. */
+    @Volatile var rtcKbps = 0
+
+    fun currentKbps(): Int = if (currentFps() == 0) 0 else kbps + rtcKbps
+
+    @Synchronized
+    fun onBytesSent(bytes: Int) { bytesInWindow += bytes }
 
     /** Called for every frame sent; measures the real frames per second and data rate. */
     @Synchronized

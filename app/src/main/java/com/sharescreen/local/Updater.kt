@@ -20,7 +20,7 @@ object Updater {
     const val REPO = "NotchSucks/sharescreenlocalmobile"
     const val ACTION_INSTALL_STATUS = "com.sharescreen.local.INSTALL_STATUS"
 
-    class Release(val versionCode: Int, val tag: String, val apkUrl: String, val notes: String)
+    class Release(val versionCode: Int, val tag: String, val apkUrl: String, val notes: String, val sizeBytes: Long)
 
     fun installedVersionCode(context: Context): Int = try {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -49,11 +49,14 @@ object Updater {
             val code = Regex("(\\d+)$").find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: return null
             val assets = json.optJSONArray("assets") ?: return null
             var url: String? = null
+            var size = 0L
             for (i in 0 until assets.length()) {
                 val a = assets.getJSONObject(i)
-                if (a.optString("name").endsWith(".apk")) { url = a.optString("browser_download_url"); break }
+                if (a.optString("name").endsWith(".apk")) {
+                    url = a.optString("browser_download_url"); size = a.optLong("size"); break
+                }
             }
-            Release(code, tag, url ?: return null, json.optString("body"))
+            Release(code, tag, url ?: return null, json.optString("body"), size)
         } catch (_: Exception) {
             null
         } finally {

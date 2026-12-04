@@ -34,9 +34,11 @@ class MainActivity : Activity() {
         const val REQ_PERMS = 2
 
         val ENGINES = listOf(
-            1 to "Fast: hardware video (recommended)",
+            2 to "Fastest: WebRTC (recommended)",
+            1 to "Fast: MP4 video stream",
             0 to "Compatible: JPEG (very old browsers)",
         )
+        val ENGINE_IDS = mapOf(2 to "webrtc", 1 to "h264", 0 to "jpeg")
         val RESOLUTIONS = listOf(100 to "Full (sharpest)", 75 to "High (recommended)", 60 to "Medium", 45 to "Low", 33 to "Very low (slow Wi-Fi)")
         val QUALITIES = listOf(90 to "Best", 80 to "High", 70 to "Normal (recommended)", 55 to "Low", 40 to "Lowest")
         val FPS = listOf(
@@ -105,7 +107,9 @@ class MainActivity : Activity() {
 
         applyInsets()
 
-        setupSpinner(engine, ENGINES, if (prefs.engine == "h264") 1 else 0) { prefs.engine = if (it == 1) "h264" else "jpeg" }
+        setupSpinner(engine, ENGINES, ENGINE_IDS.entries.firstOrNull { it.value == prefs.engine }?.key ?: 2) {
+            prefs.engine = ENGINE_IDS[it] ?: "webrtc"
+        }
         setupSpinner(resolution, RESOLUTIONS, prefs.scalePercent) { prefs.scalePercent = it }
         setupSpinner(quality, QUALITIES, prefs.jpegQuality) { prefs.jpegQuality = it }
         setupSpinner(fps, FPS, prefs.maxFps) { picked ->
@@ -180,7 +184,8 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.updateCard).visibility = View.VISIBLE
         findViewById<TextView>(R.id.updateTitle).text = "Update available: ${rel.tag}"
         findViewById<TextView>(R.id.updateText).text =
-            "You have ${Updater.installedVersionName(this)}. The download uses the internet (about 0.1 MB)."
+            "You have ${Updater.installedVersionName(this)}. The download uses the internet " +
+                "(about ${maxOf(1, (rel.sizeBytes + 500_000) / 1_000_000)} MB)."
     }
 
     private fun startUpdate() {

@@ -34,6 +34,8 @@ class HttpServer(
     private val audioChannels: Int,
     private val video: VideoHub? = null,
     private val maxFps: Int = 60,
+    /** WebRTC signaling: browser offer SDP in, our answer SDP out (null = unavailable). */
+    private val rtcAnswer: ((String) -> String?)? = null,
 ) {
     private var serverSocket: ServerSocket? = null
     private val pool: ExecutorService = Executors.newCachedThreadPool()
@@ -86,7 +88,12 @@ class HttpServer(
         }
     }
 
-    private class Request(val method: String, val path: String, val query: Map<String, String>)
+    private class Request(
+        val method: String,
+        val path: String,
+        val query: Map<String, String>,
+        val contentLength: Int,
+    )
 
     private fun readRequest(input: InputStream): Request? {
         // Read the request head (up to the blank line), max 16 KiB.
@@ -128,7 +135,8 @@ class HttpServer(
                 }
             }
         }
-        return Request(parts[0].uppercase(), path, query)
+        val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return Request(parts[0].uppercase(), path, query, length)
     }
 
     private fun pinOk(req: Request): Boolean {
@@ -143,6 +151,10 @@ class HttpServer(
         val input = socket.getInputStream()
         val out = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
         val req = readRequest(input) ?: return
+        if (req.method == "POST" && req.path == "/rtc") {
+            handleRtc(req, input, out)
+            return
+        }
         if (req.method != "GET" && req.method != "HEAD") {
             sendSimple(out, 405, "Method Not Allowed", "text/plain", "Method not allowed".toByteArray())
             return
@@ -162,7 +174,9 @@ class HttpServer(
                     append("\"viewers\":").append(ShareState.viewers.get()).append(',')
                     append("\"fps\":").append(ShareState.currentFps()).append(',')
                     append("\"kbps\":").append(ShareState.currentKbps()).append(',')
-                    append("\"mode\":\"").append(if (video != null) "h264" else "jpeg").append("\",")
+                    val mode = when { rtcAnswer != null -> "webrtc"; video != null -> "h264"; else -> "jpeg" }
+                    append("\"mode\":\"").append(mode).append("\",")
+                    append("\"mse\":").append(video != null).append(',')
                     append("\"device\":\"").append(jsonEscape(Build.MODEL ?: "Android")).append("\"")
                     append("}")
                 }
@@ -243,6 +257,29 @@ class HttpServer(
             }
         } finally {
             ShareState.viewers.decrementAndGet()
+        }
+    }
+
+    private fun handleRtc(req: Request, input: InputStream, out: OutputStream) {
+        if (!pinOk(req)) { Thread.sleep(400); sendSimple(out, 403, "Forbidden", "text/plain", "Wrong PIN".toByteArray()); return }
+        val answerFn = rtcAnswer
+        if (answerFn == null) { sendSimple(out, 404, "Not Found", "text/plain", "WebRTC is off".toByteArray()); return }
+        if (req.contentLength <= 0 || req.contentLength > 256 * 1024) {
+            sendSimple(out, 400, "Bad Request", "text/plain", "Bad offer".toByteArray()); return
+        }
+        val body = ByteArray(req.contentLength)
+        var n = 0
+        while (n < body.size) {
+            val r = input.read(body, n, body.size - n)
+            if (r < 0) break
+            n += r
+        }
+        if (n < body.size) return
+        val answer = try { answerFn(String(body, Charsets.UTF_8)) } catch (_: Exception) { null }
+        if (answer == null) {
+            sendSimple(out, 503, "Service Unavailable", "text/plain", "Too many viewers or WebRTC unavailable".toByteArray())
+        } else {
+            sendSimple(out, 200, "OK", "application/sdp", answer.toByteArray(Charsets.UTF_8))
         }
     }
 
